@@ -1,0 +1,2384 @@
+#!/bin/bash
+#######################################################################
+# ripfsd.sh - ersetzt crontab + 1.sh ... 9.sh + symbolizer + mergeMP4
+#             + makeMonochromMP4 + web2ipfs in EINEM Script.
+#
+# Start (crontab):   @reboot mkdir -p "$HOME/.ipfs/music/logs" && /bin/ripfsd.sh >> "$HOME/.ipfs/music/logs/ripfsd-boot.log" 2>&1
+# Logs:              ~/.ipfs/music/logs/*.log   (alles andere Temporäre: /tmp/ripfsd-<uid>/)
+#
+# Aufruf von Hand:
+#   ripfsd.sh                      Daemon starten (Standard)
+#   ripfsd.sh symbolizer <von> <nach> [modus] [timeout]
+#   ripfsd.sh mergemp4 [dateien...]
+#   ripfsd.sh monochrome           mp4 im aktuellen Ordner -> monochrom
+#   ripfsd.sh web2ipfs <site> [--silent] [--mirror]
+#   ripfsd.sh job <funktionsname>  einen Job einmal ausführen (Test)
+#   ripfsd.sh rebuild              (backup2ipfs) Dateien aus ./ipfs-urls.txt per ipfs get holen
+#   ripfsd.sh move                 (backup2ipfs) ~/.ipfs/music/.import in IPFS ablegen + Website bauen
+#   ripfsd.sh cid <datei>          IPFS-CID einer Datei ermitteln (ipfs add --only-hash)
+#   ripfsd.sh migrate-urls         vorhandene ipfs-urls.txt auf "<cid>;<pfad>" kürzen (läuft auch beim Booten)
+#   ripfsd.sh version              lokale Version anzeigen
+#   ripfsd.sh audio-test           Soundkarte/Geräte für mpg123 testen (Diagnose)
+#   ripfsd.sh update               sofort mit GitHub vergleichen (ignoriert updateInterval)
+#
+# Konfiguration (ripfs.conf, Format "schluessel:wert"), zusätzlich zu den
+# bisherigen Schlüsseln:
+#   gatewayLAN:1          Gateway auf 0.0.0.0 statt 127.0.0.1 (Standard: nur lokal)
+#   worldWritable:1       chmod 777 statt ug+rwX,o+rX (Standard: kein 777)
+#   maxFriendBytes:<n>    Größenlimit je Freund beim Sync (Standard 5 GiB)
+#   importRetries:3       Wiederholungen für fehlgeschlagene Importe (import-failed/), 0 = keine
+#   importRetryMinutes:60 Wartezeit vor jeder Wiederholung
+#   updateInterval:<h>    Version mit GitHub vergleichen und bei neuerer Version aktualisieren:
+#                         0 = aus, 1 = stündlich, 24 = täglich (Standard)
+#   updateRepo:<owner/repo>  updateBranch:main  updateFile:ripfsd.sh
+#   Die laufende Version steht zur Information in ~/.ipfs/music/version.txt
+# Geheimnisse: DuckDNS-Token in ~/.config/duckdns.token (chmod 600)
+#              GitHub-Token (nur für private Repos) in ~/.config/ripfsd/github.token (chmod 600)
+#######################################################################
+
+# WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
+RIPFSD_VERSION=1.8.1
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+
+MUSIC="$HOME/.ipfs/music"
+CONF="$MUSIC/ripfs.conf"
+IPFS=$(command -v ipfs || echo /usr/local/bin/ipfs)
+RUN="${TMPDIR:-/tmp}/ripfsd-$(id -u)"        # Locks, Marken, Temporäres - nur für diesen Benutzer
+LOGDIR="$MUSIC/logs"                          # alle *.log-Dateien
+JS_CID_DEFAULT=QmQ5qc6HsXVf4YDnayvJZKGt5rLzMccrqiLvjrYyX6YXFK
+NOTES_CID_DEFAULT=QmbLg6fcvzD4RR9tLgz6qSqac5JYrz1JT5ZC3DGgpKU3fQ
+
+CID_RE='^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,})$'
+PEER_RE='^(12D3Koo[1-9A-HJ-NP-Za-km-z]{40,}|Qm[1-9A-HJ-NP-Za-km-z]{44})$'
+
+F_START="$MUSIC/ipfs-urls.delete-this-file-2-START-AUTOMATION"
+F_STOP="$MUSIC/ipfs-urls.delete-this-file-2-STOP-AUTOMATION"
+F_SYNC="$MUSIC/.ipfs-urls.delete-this-file-to-sync"
+F_YT="$MUSIC/.ipfs-urls.delete-this-file-to-download-from-youtube"
+F_ROT_LIST="$MUSIC/ipfs-urls.delete-this-file-to-rotate-fetching-list"
+F_ROT_DATA="$MUSIC/ipfs-urls.delete-this-file-to-rotate-data"
+F_SNAP="$MUSIC/ipfs-urls.delete-this-file-2-make-server-snapshot"
+SEARCH="$MUSIC/ipfs-urls-import-searchlist.txt"
+LIST="$MUSIC/ipfs-urls-list.txt"
+
+#######################################################################
+# Hilfsfunktionen
+#######################################################################
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
+
+# Wert eines Schlüssels aus ripfs.conf ("schluessel:wert")
+cfgv() { sed -n "s/^[[:space:]]*$1[[:space:]]*:[[:space:]]*\([^[:space:]#]*\).*/\1/p" "$CONF" 2>/dev/null | head -n1; }
+cfg()  { [ "$(cfgv "$1")" = "$2" ]; }
+
+# CID aus ripfs.conf (Schlüssel $1), sonst Standard $2; Schlüssel vorhanden aber leer = deaktiviert
+conf_cid() {
+	local v
+	if grep -qE "^[[:space:]]*$1[[:space:]]*:" "$CONF" 2>/dev/null; then
+		v=$(cfgv "$1"); [ -n "$v" ] || return 1
+		valid_cid "$v" || { log "$1 in ripfs.conf ist keine gültige CID - ignoriert" >&2; return 1; }
+		printf '%s\n' "$v"
+	else
+		printf '%s\n' "$2"
+	fi
+}
+js_cid()    { conf_cid jsCid "$JS_CID_DEFAULT"; }
+notes_cid() { conf_cid notesCid "$NOTES_CID_DEFAULT"; }
+
+valid_cid()  { [[ ${1:-} =~ $CID_RE ]]; }
+valid_peer() { [[ ${1:-} =~ $PEER_RE ]]; }
+
+automation_on() { [ ! -e "$F_START" ]; }       # Datei vorhanden = Automatik AUS
+import_flag()   { [ -n "$(find "$MUSIC" -maxdepth 1 -name 'ipfs-urls.IMPORT-*' -print -quit 2>/dev/null)" ]; }
+recent()        { [ -n "$(find "$1" -type f -mmin "-$2" -print -quit 2>/dev/null)" ]; }   # Datei jünger als N Min.
+old_exists()    { [ -n "$(find "$1" -type f -mmin "+$2" -print -quit 2>/dev/null)" ]; }   # Datei älter als N Min.
+used_pct()      { df "$HOME/.ipfs" | tail -1 | awk '{print $5}' | tr -dc '0-9'; }
+safe_name()     { printf '%s' "$1" | tr -c 'A-Za-z0-9._ -' '_' | sed 's/^\.*//'; }
+
+# Default-ripfs.conf anlegen, falls sie fehlt (bestehende Dateien werden nie angefasst)
+ensure_conf() {
+	[ -e "$CONF" ] && return 0
+	mkdir -p "$(dirname "$CONF")" || return 1
+	cat > "$CONF.tmp" <<'RIPFS_CONF_EOF'
+# ripfs.conf - one setting per line as "key:value"; lines starting with # are comments.
+
+# ======================================================================
+# Operation
+# ======================================================================
+
+# connect to the global ipfs network (0:no, 1:yes)
+ipfs_online_at_startup:1
+
+# start the automatic import at startup (0:no, 1:yes)
+start_rips_at_startup:0
+
+# start the automation again when enough disk space is free (usage <= maxSpace) (0:no, 1:yes)
+restartEngine:1
+
+# max usage of the disk in percent; above it unused ipfs data is cleaned up
+maxSpace:95
+
+# let the ipfs gateway listen on the LAN too (0:localhost only, 1:LAN)
+gatewayLAN:1
+
+# make files world-writable, chmod 777 (0:no: ug+rwX,o+rX; 1:yes)
+worldWritable:1
+
+# CID of the javascript files pinned at startup and protected from the cleanup
+# (empty value: nothing is pinned)
+jsCid:QmQ5qc6HsXVf4YDnayvJZKGt5rLzMccrqiLvjrYyX6YXFK
+
+# ======================================================================
+# Import
+# ======================================================================
+
+# use the optical drive (CD/DVD) (0:no, 1:yes)
+useOptical:0
+
+# import DVDs after reading (0:no, 1:yes)
+autoimport_DVD:1
+
+# import audio CDs after reading (0:no import, 1:import, 2:recognize + import)
+autoimport_CD:1
+
+# start the camera (motion) at startup (0:no, 1:yes)
+cam_on_at_startup:0
+
+# import the results of the camera (0:no, 1:yes)
+autoimport_CAM:1
+
+# import recognized mp3 files (0:no, 1:yes)
+importShazam:0
+
+# hand exported data over to the song recognition (0:no, 1:yes)
+moveExported:0
+
+# create an mp3 sampler from random songs (0:no, 1:yes)
+createMp3Sampler:0
+
+# CID of toolipfs.png (cover of the sampler); fetched from ipfs when
+# ~/.ipfs/music/toolipfs.png is missing (empty value: never fetch)
+notesCid:QmbLg6fcvzD4RR9tLgz6qSqac5JYrz1JT5ZC3DGgpKU3fQ
+
+# failed imports (folder import-failed): number of automatic retries (0: never retry)
+importRetries:3
+
+# minutes to wait before each retry
+importRetryMinutes:60
+
+# ======================================================================
+# Friends and sharing
+# ======================================================================
+
+# get random friends when the friends list is empty (0:no, 1:yes)
+randomFriends:1
+
+# get new friends from existing friends and share your list to extend the network (0:no, 1:yes)
+shareFriends:1
+
+# share the archive data (0:no, 1:yes)
+shareData:1
+
+# sync friends daily (0:no, 1:yes)
+dailySyncFriends:1
+
+# handle data from friends: 0: do nothing; 1: import; 2: export; 3: link to archive
+handleFriendsData:0
+
+# max size of data per friend in bytes (0: no limit)
+maxFriendBytes:5368709120
+
+# delete data which is already stored at friends when disk space is low (0:no, 1:yes)
+cleanFriendsData:0
+
+# ======================================================================
+# Website and snapshot
+# ======================================================================
+
+# show the archive on the website (0:no, 1:yes)
+showArchiveOnline:1
+
+# automatic snapshot (0:no; 1:auto; 2:auto + clean)
+autoSnapshot:0
+
+# ======================================================================
+# Music player
+# ======================================================================
+
+# play random music (0:no, 1:yes)
+playRandomMusic:1
+
+# fill the random list automatically (0:no, 1:yes)
+fillRandomList:1
+
+# audio output module of mpg123 (alsa, pulse, oss, ...); empty: mpg123 chooses itself
+audioOutput:
+
+# audio device of mpg123, e.g. plughw:1,0 (empty: system default);
+# find a working one with: ripfsd.sh audio-test
+audioDevice:plughw:1,0
+
+# run mpg123 with sudo (0:no, 1:yes)
+playerSudo:1
+
+# ======================================================================
+# Updates (GitHub)
+# ======================================================================
+
+# check for a newer ripfsd.sh on GitHub every N hours (0: off, 1: every hour, 24: daily).
+# If GitHub has a higher version (RIPFSD_VERSION in the script header), the script is
+# downloaded, checked, backed up and replaced.
+updateInterval:24
+
+# repository as owner/repo (https://github.com/<owner>/<repo>)
+updateRepo:rennschnecke123/ToolIPFS
+
+# branch and path of the script inside the repository
+updateBranch:main
+updateFile:ripfsd.sh
+
+# Private repository: store a GitHub token in ~/.config/ripfsd/github.token (chmod 600).
+# Remember to raise RIPFSD_VERSION in the script with every change you push.
+RIPFS_CONF_EOF
+	mv -n -- "$CONF.tmp" "$CONF" && { fix_perms "$CONF"; log "ripfs.conf fehlte - Default angelegt: $CONF"; }
+}
+
+fix_perms() {
+	if cfg worldWritable 1; then chmod -R 777 "$1" 2>/dev/null
+	else chmod -R ug+rwX,o+rX "$1" 2>/dev/null; fi
+}
+
+# Nach jedem Job: alle Einträge der betroffenen Ordner korrigieren, die sich seit dem Jobstart
+# geändert haben (ctime, erfasst auch mv/rename). Sudo-Fallback für root-eigene Dateien.
+fix_perms_since() {
+	local s=$1 d mode=ug+rwX,o+rX; shift
+	cfg worldWritable 1 && mode=777
+	for d in "$@"; do
+		[ -e "$d" ] || continue
+		find "$d" -not -type l -cnewer "$s" -exec chmod "$mode" {} + 2>/dev/null \
+		|| find "$d" -not -type l -cnewer "$s" -exec sudo -n chmod "$mode" {} + 2>/dev/null
+	done
+	return 0
+}
+
+# Welche Ordner/Dateien ein Job verändern kann (Schlüssel = Jobname in tick/run)
+declare -A JOB_DIRS=(
+	[fill_random]="$MUSIC/randomPlay"
+	[archive]="$MUSIC/data-archive-online:$MUSIC/data"
+	[push_list]="$LIST"
+	[files2dir]="$MUSIC/files2dir"
+	[publish_id]="$MUSIC/ripfs-id.txt"
+	[recognize]="$MUSIC/mp3-out:$MUSIC/mp3-unknown:$MUSIC/mp3-in"
+	[mark_import]="$MUSIC/import:$MUSIC/data"
+	[cam_import]="$MUSIC/import"
+	[clean_filenames]="$MUSIC/clean-filenames"
+	[slices]="$MUSIC/10s-slices"
+	[concat_mp4]="$MUSIC/concat-mp4"
+	[data2web]="$MUSIC/data2web"
+	[friends]="$MUSIC/friends-archive:$MUSIC/global-archive:$MUSIC/import:$MUSIC/export:$MUSIC/data-archive-online:$MUSIC/friends.txt"
+	[friends_reset]="$MUSIC/friends-archive"
+	[autofriends]="$MUSIC/friends.txt"
+	[random_friends]="$MUSIC/friends.txt"
+	[create_all]="$MUSIC/import"
+	[monochrome]="$MUSIC/mp4-to-monochrome"
+	[convert_3d]="$MUSIC/convert-2-3d"
+	[convert_x265]="$MUSIC/convert-2-x265"
+	[convert_mp3]="$MUSIC/convert-2-mp3"
+	[convert_mp4]="$MUSIC/convert-2-mp4"
+	[snapshot]="$MUSIC/snapshot"
+	[backup]="$MUSIC/data-backups"
+	[snapshot_import]="$MUSIC/snapshot-import"
+	[import_shazam]="$MUSIC/import:$MUSIC/mp3-out"
+	[dvd]="$MUSIC/DVDs"
+	[cd]="$MUSIC/CDs"
+	[dvd_move]="$MUSIC/import:$MUSIC/DVDs"
+	[cd_move]="$MUSIC/import:$MUSIC/mp3-in:$MUSIC/CDs"
+	[move_exported]="$MUSIC/mp3-in:$MUSIC/exported"
+	[export]="$MUSIC/exported:$MUSIC/export"
+	[space]="$MUSIC/delete-from-ipfs"
+	[list_build]="$LIST"
+	[list_rotate]="$MUSIC/import"
+	[from_yt]="$LIST:$SEARCH"
+	[yt_fetch]="$MUSIC/.import:$SEARCH"
+	[import_prepare]="$MUSIC/.import"
+	[stop_button]="$F_START:$F_STOP:$F_ROT_LIST:$F_ROT_DATA"
+	[motion_start]="$MUSIC/START-MOTION"
+	[motion_stop]="$MUSIC/STOP-MOTION"
+	[motion_init]="$MUSIC/START-MOTION:$MUSIC/STOP-MOTION"
+	[nosync]="$MUSIC/ipfs-urls.nosync"
+	[links_data]="$MUSIC/data"
+	[links_archive]="$MUSIC/data-archive-online"
+	[update]="$MUSIC/script-backups:$MUSIC/.update-last-check"
+	[fetch_notes]="$MUSIC/toolipfs.png"
+	[fetch_js]="$MUSIC/toolipfs.js"
+	[stage1]="$MUSIC/.import:$SEARCH"
+	[retry_failed]="$MUSIC/.import:$SEARCH:$MUSIC/import-failed"
+	[import_run]="$MUSIC"
+	[mp4jpg]="$MUSIC/mp4-to-jpg"
+)
+
+# Befehl ausführen, danach fix_perms_since auf die Ordner des Jobs ($1 = Schlüssel in JOB_DIRS)
+perm_job() {
+	local n=$1 s="$RUN/stamp.$1" rc dirs=(); shift
+	touch -d '1 second ago' "$s"
+	"$@"; rc=$?
+	IFS=: read -ra dirs <<< "${JOB_DIRS[$n]:-}"
+	[ "${#dirs[@]}" -gt 0 ] && fix_perms_since "$s" "${dirs[@]}"
+	return $rc
+}
+
+urlenc() {
+	local s=$1 i c out=
+	for ((i=0; i<${#s}; i++)); do
+		c=${s:i:1}
+		case $c in [A-Za-z0-9._~+-]) out+=$c ;; *) out+=$(printf '%%%02X' "'$c") ;; esac
+	done
+	printf '%s' "$out"
+}
+
+# alle Dateien unter $2 in den Ordner $1 verschieben, ohne etwas zu überschreiben
+flatten_into() {
+	local t=$1 root=$2 f b dest n
+	find "$root" -type f -print0 | while IFS= read -r -d '' f; do
+		[ "$(dirname "$f")" = "$t" ] && continue
+		b=$(basename "$f"); dest="$t/$b"; n=1
+		if [ "$b" = ipfs-urls.txt ] && [ -e "$dest" ]; then rm -f -- "$f"; continue; fi  # schon zusammengeführt
+		while [ -e "$dest" ]; do dest="$t/${n}_$b"; n=$((n+1)); done
+		mv -n -- "$f" "$dest"
+	done
+}
+
+disc_present() {
+	cfg useOptical 1 || return 1          # useOptical:0 in ripfs.conf = Laufwerk nicht anfassen
+	[ -b /dev/sr0 ] || return 1
+	command -v udevadm >/dev/null 2>&1 || return 0
+	udevadm info -q property -n /dev/sr0 2>/dev/null | grep -q '^ID_CDROM_MEDIA=1'
+}
+
+# m3u-Zeilen nur erlauben, wenn sie http(s) oder lokale Dateien unter MUSIC sind
+m3u_filter() { grep -E "^(#|https?://|$MUSIC/)" | grep -v '\.\./'; }
+
+#######################################################################
+# Eingebettete Werkzeuge
+#######################################################################
+
+# ---- symbolizer (läuft immer in eigener Subshell: exit beendet nur ihn) ----
+symbolizer() (
+
+#############################################
+# syntax:
+# symbolizer <from> <to> [mode] [timeout]
+#
+# possible override modes
+# - archive
+# - rsync
+# - snap
+# - rebuild
+#
+#############################################
+# by R.Rusch, Berlin 2020
+# Contact: https://keybase.io/reinerrusch
+#############################################
+
+
+from=$1
+to=$2
+omode=$3
+timeout=$4
+mode=""
+restricted=0
+
+FREETO=$(df $to | tail -1 | awk '{print $5}' | cut -d'%' -f1)
+FREEFROM=$(df $from | tail -1 | awk '{print $5}' | cut -d'%' -f1)
+
+if [ "$omode" != "" ] && [ "$omode" != "archive" ] && [ "$omode" != "rsync" ] && [ "$omode" != "snap" ] && [ "$omode" != "rebuild" ] && [ "$omode" != "safe" ] && [ "$omode" != "blackhole" ] && [ "$omode" != "justLink" ] && [ "$omode" != "alternate" ];
+then
+	echo "unknown mode $omode"
+	exit 0
+fi
+
+if [ "$timeout" == "" ];
+then
+	timeout=3600
+fi
+
+
+
+if [ "$from" == "" ] || [ "$to" == "" ];
+then
+	echo ""
+	echo "Syntax:"
+	echo "symbolizer <from> <to> [mode] [timeout]"
+	echo ""
+	echo "possible override modes:"
+	echo "- archive"
+	echo "- rsync"
+	echo "- snap"
+	echo "- rebuild"
+	echo "- safe"
+	echo "- blackhole"
+	echo "- justLink"
+	echo "- alternate"
+
+
+        exit 0
+else
+        from=$(readlink -f "$from")
+        to=$(readlink -f "$to")
+        echo "$from -> $to"
+        if [ "$from" = "/" ] || [ "$to" = "/" ]; then echo "refusing to work on /" >&2; exit 1; fi
+fi
+
+
+# Test if available
+if [ ! -d "$from" ]; then
+    echo "$from doesn't exist or isn't a directory"
+    exit 1
+fi
+if [ ! -d "$to" ]; then
+    echo "$to doesn't exist or isn't a directory"
+    exit 1
+fi
+
+if [ "$omode" == "safe" ];
+then
+	restricted=1
+	omode="safe"
+	mode="safe"
+fi
+
+if [ "$omode" == "" ];
+then
+	omode="default";
+	mode="default";
+
+fi
+
+
+if [ "$omode" == "alternate" ];
+then
+	if [ "$FREEFROM" -lt "80" ] && [ "$FREETO" -lt "80" ];
+	then
+		mode="rsync"
+	else
+		if [ "$FREETO" -lt "90" ];
+		then
+			mode='archive'
+		else			
+			mode='snap'
+		fi
+	fi
+fi
+
+if [ ! -e "$from"/.archive ] && [ ! -e "$from"/.snap ] && [ "$omode" == "safe" ];
+then
+	if [ ! -e "$from"/.rebuild ];
+	then
+        	touch "$from"/.archive >/dev/null 2>&1
+	        touch "$from"/.snap >/dev/null 2>&1
+	else
+		rm "$from"/.rebuild >/dev/null 2>&1
+	fi
+fi
+
+
+# modes
+if [ "$omode" == "safe" ];
+then
+	#archive
+	if [ -e "$from"/.archive ] && [ ! -e "$from"/.snap ];
+	then
+		mode="archive"
+	fi
+
+	#rsync
+        if [ -e "$from"/.archive ] && [ -e "$from"/.snap ];
+        then
+		mode="rsync"
+	fi
+	
+	#snap
+        if [ ! -e "$from"/.archive ] && [ -e "$from"/.snap ];
+        then
+		mode="snap"
+	fi
+
+	#rebuild
+        if [ ! -e "$from"/.archive ] && [ ! -e "$from"/.snap ] && [ -e "$from"/.rebuild ];
+        then
+		mode="rebuild"
+        fi
+else 
+	if [ "$mode" == "" ];
+	then
+		mode="$omode"
+	fi
+fi
+
+
+# do it!
+
+
+# remove garbage
+find "$from"/ -xtype l -delete >/dev/null 2>&1 &
+
+
+# status file
+#echo "Mode: " $mode > "$from"/.syncStatus
+#echo "Job startet: " $(date) >> "$from"/.syncStatus
+
+
+
+# rebuild mode
+if [ "$mode" == "rebuild" ] && [ "$restricted" -eq "0" ];
+then
+	echo "Mode: rebuild"
+	if [ "$omode" == "" ];
+	then
+		touch "$from"/.archive >/dev/null 2>&1
+	touch "$from"/.snap >/dev/null 2>&1
+	fi
+	find "$from" -type l -print -exec cp "{}" "{}.tmp" \; -exec mv "{}.tmp" "{}" \; 
+	# status file
+#	echo "Job finished: " $(date) >> "$from"/.syncStatus
+	exit 0
+fi
+	
+# snap mode
+if [ "$mode" == "snap" ] && [ $restricted -eq 0 ];
+then
+	echo "Mode: snap"
+	# Schutz: leere/nicht eingehängte Quelle würde das Ziel per --delete leeren
+	if [ -z "$(find "$from" -mindepth 1 -not -name '.*' -print -quit)" ]; then
+		echo "snap: source $from is empty/not mounted - abort (no --delete)" >&2
+		exit 1
+	fi
+	rsync -rP --size-only --safe-links --delete --max-delete="${SYMBOLIZER_MAX_DELETE:-500}" "$from"/ "$to"/ || { echo "snap: rsync failed" >&2; exit 1; }
+	rm "$from"/.snap >/dev/null 2>&1
+	# status file
+#	echo "Job finished: " $(date) >> "$from"/.syncStatus
+	exit 0
+fi
+        
+	
+# archive mode
+if [ "$mode" == "archive" ];
+then
+	echo "Mode: archive"
+	timeout -k $timeout -s 9 $timeout rsync -rP --size-only --safe-links --size-only --remove-source-files "$from"/* "$to"/ 
+	cp -vans  "$to"/* "$from"/ 
+	# status file
+#	echo "Job finished: " $(date) >> "$from"/.syncStatus
+	exit 0
+fi
+	
+# rsync mode	
+if [ "$mode" == "rsync" ];
+then
+	echo "Mode: rsync"
+	rsync -rP --size-only --safe-links --size-only "$from"/* "$to"/ 
+	# status file
+#	echo "Job finished: " $(date) >> "$from"/.syncStatus
+	exit 0
+fi
+
+# blackhole mode
+if [ "$mode" == "blackhole" ];
+then
+        echo "Mode: blackhole"
+	find "$from" -type l -delete >/dev/null 2>&1
+        rsync -rP --size-only --safe-links --size-only --remove-source-files "$from"/* "$to"/
+	find "$from" -type d -mindepth 1 -empty -delete >/dev/null 2>&1
+        # status file
+#        echo "Job finished: " $(date) >> "$from"/.syncStatus
+        exit 0
+fi
+
+# justLink mode  
+if [ "$mode" == "justLink" ];
+then
+        echo "Mode: justLink"
+        cp -vans  "$to"/* "$from"/ 
+        # status file
+#        echo "Job finished: " $(date) >> "$from"/.syncStatus
+        exit 0
+fi
+
+# default mode
+if [ "$mode" == "default" ];
+then
+	echo "Step 1"
+        echo "Mode: rsync"
+#	echo "Step 1" >> "$from"/.syncStatus
+#	echo "Mode: rsync" >> "$from"/.syncStatus
+        rsync -rP --size-only --safe-links --size-only "$from"/* "$to"/
+#	echo "Step 1 finished: " $(date) >> "$from"/.syncStatus
+	echo "Step 2"
+	echo "Mode: archive"
+#	echo "Step 2" >> "$from"/.syncStatus
+#        echo "Mode: archive" >> "$from"/.syncStatus
+	timeout -k $timeout -s 9 $timeout rsync -rP --size-only --safe-links --size-only --remove-source-files "$from"/* "$to"/
+        cp -vans  "$to"/* "$from"/ 
+#	echo "Step 2 finished: " $(date) >> "$from"/.syncStatus
+
+        exit 0
+fi
+)
+
+# ---- mergeMP4.sh ----
+# Fingerabdruck einer Datei (Video + Audio) mit EINEM ffprobe-Aufruf
+function _fingerprint() {
+  ffprobe -v error \
+    -show_entries stream=codec_type,codec_name,width,height,r_frame_rate,pix_fmt,sample_aspect_ratio,sample_rate,channels \
+    -of compact=p=0 "$1" 2>/dev/null </dev/null |
+    awk '/codec_type=video/ && !v {print; v=1} /codec_type=audio/ && !a {print; a=1}' | sort
+}
+export -f _fingerprint
+
+# Pfad für concat-Liste absolut machen und maskieren
+function _concat_line() {
+  local f="$1"
+  case "$f" in
+    /*) ;;
+    *) f="$PWD/$f" ;;
+  esac
+  printf "file '%s'\n" "${f//\'/\'\\\'\'}"
+}
+
+_mergemp4_impl() {
+  local copy_mode="auto"
+  local target_w="" target_h="" target_fps=""
+
+  # Flags an beliebiger Stelle erlauben: --copy, --encode, --width N, --height N, --fps N
+  local args=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --copy) copy_mode=1; shift ;;
+      --encode) copy_mode=0; shift ;;
+      --width) target_w="${2:-}"; shift 2 ;;
+      --height) target_h="${2:-}"; shift 2 ;;
+      --fps) target_fps="${2:-}"; shift 2 ;;
+      *) args+=("$1"); shift ;;
+    esac
+  done
+  set -- ${args[@]+"${args[@]}"}
+
+  if [ $# -eq 1 ]; then
+    echo "Nur eine Datei angegeben, nichts zu tun." >&2
+    return 1
+  fi
+
+  local outputfile="output.mp4"
+  local inputfiles=()
+
+  if [ $# -eq 0 ]; then
+    # ohne Argumente: alle mp4 im aktuellen Verzeichnis (natural order),
+    # aber ohne die Ausgabedatei eines früheren Laufs
+    while IFS= read -r -d '' f; do
+      [ "$f" = "./$outputfile" ] && continue
+      inputfiles+=("$f")
+    done < <(find . -maxdepth 1 -type f -iname '*.mp4' -print0 | sort -zV)
+  elif [ $# -eq 2 ]; then
+    inputfiles=("$1" "$2")
+  else
+    outputfile="${@: -1}"
+    inputfiles=("${@:1:$#-1}")
+  fi
+
+  if [ ${#inputfiles[@]} -lt 2 ]; then
+    echo "Zu wenige Eingabedateien gefunden (mindestens 2 nötig)." >&2
+    return 1
+  fi
+
+  local f
+  for f in "${inputfiles[@]}"; do
+    if [ ! -f "$f" ]; then
+      echo "Datei nicht gefunden: $f" >&2
+      return 1
+    fi
+  done
+
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    echo "ffmpeg ist nicht installiert." >&2
+    return 1
+  fi
+
+  local n=${#inputfiles[@]}
+  echo "Merge ($n Dateien) -> $outputfile"
+  printf '  - %s\n' "${inputfiles[@]}"
+
+  WORK_DIR=$(mktemp -d)
+  if [ -z "$WORK_DIR" ] || [ ! -d "$WORK_DIR" ]; then
+    echo "Konnte kein temporäres Verzeichnis anlegen." >&2
+    return 1
+  fi
+  local listfile="$WORK_DIR/list.txt"
+  : > "$listfile"
+
+  # Automatische Erkennung: stimmen Video- und Audio-Parameter aller
+  # Eingabedateien überein? Nur dann ist reiner Stream-Copy sicher.
+  if [ "$copy_mode" = "auto" ]; then
+    local ref formats_match=1 jobs
+    jobs=$(nproc 2>/dev/null || echo 4)
+    echo "Formatprüfung ($n Dateien, $jobs parallel) ..."
+    ref=$(_fingerprint "${inputfiles[0]}")
+    export REF_FP="$ref"
+    if [ -n "$(printf '%s\0' "${inputfiles[@]:1}" |
+         xargs -0 -n1 -P "$jobs" bash -c '[ "$(_fingerprint "$1")" = "$REF_FP" ] || echo x' _ 2>/dev/null |
+         head -n1)" ]; then
+      formats_match=0
+    fi
+
+    if [ "$formats_match" -eq 1 ]; then
+      echo "Formatprüfung: alle Dateien identisch  -> Stream-Copy"
+      copy_mode=1
+    else
+      echo "Formatprüfung: Dateien unterscheiden sich -> Re-Encode mit Normalisierung"
+      copy_mode=0
+    fi
+  fi
+
+  local status i
+
+  if [ "$copy_mode" -eq 1 ]; then
+    # Stream-Copy via concat-Demuxer. Vorher jede Datei per schnellem Remux
+    # bereinigen (kein Re-Encode), das behebt unvollständig geschriebene
+    # Container (fehlendes moov-Atom) und Timestamp-Probleme.
+    for (( i=0; i<n; i++ )); do
+      local src="${inputfiles[$i]}"
+      local clean="$WORK_DIR/$(printf '%05d' "$i").mp4"
+      CUR="$((i+1))/$n Remux: $src"
+      echo "[$((i+1))/$n] Remux: $src"
+      if ffmpeg -nostdin -y -v error -err_detect ignore_err -fflags +genpts+igndts \
+           -i "$src" -c copy "$clean" </dev/null \
+         && [ -s "$clean" ]; then
+        _concat_line "$clean" >> "$listfile"
+      else
+        echo "Hinweis: Remux von '$src' fehlgeschlagen, verwende Originaldatei." >&2
+        _concat_line "$src" >> "$listfile"
+      fi
+    done
+  else
+    # Zielformat ermitteln (aus dem ersten Input, falls nicht per Flag gesetzt)
+    if [ -z "$target_w" ] || [ -z "$target_h" ]; then
+      local dims
+      dims=$(ffprobe -v error -select_streams v:0 \
+        -show_entries stream=width,height \
+        -of csv=p=0:s=x "${inputfiles[0]}" </dev/null)
+      target_w="${target_w:-${dims%x*}}"
+      target_h="${target_h:-${dims#*x}}"
+    fi
+    if [ -z "$target_fps" ]; then
+      local rawfps
+      rawfps=$(LC_ALL=C ffprobe -v error -select_streams v:0 \
+        -show_entries stream=r_frame_rate \
+        -of csv=p=0 "${inputfiles[0]}" </dev/null)
+      # r_frame_rate kommt als Bruch, z.B. "30000/1001" -> auf ganze fps runden
+      target_fps=$(LC_ALL=C awk -F/ '{ if ($2=="") print $1; else printf "%.0f", $1/$2 }' <<< "$rawfps")
+    fi
+
+    if [ -z "$target_w" ] || [ -z "$target_h" ] || [ -z "$target_fps" ]; then
+      echo "Konnte Zielauflösung/fps nicht ermitteln (ffprobe-Fehler?)." >&2
+      return 1
+    fi
+
+    echo "Zielformat: ${target_w}x${target_h} @ ${target_fps}fps"
+
+    local vf="scale=${target_w}:${target_h}:force_original_aspect_ratio=decrease,"
+    vf+="pad=${target_w}:${target_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
+    vf+="setsar=1,fps=${target_fps},format=yuv420p"
+    local af="aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad"
+
+    # Jede Datei einzeln auf das Zielformat bringen. Immer mit -nostdin und
+    # </dev/null, damit ffmpeg nie auf Tastatureingaben wartet.
+    for (( i=0; i<n; i++ )); do
+      local src="${inputfiles[$i]}"
+      local seg="$WORK_DIR/$(printf '%05d' "$i").mkv"
+      local has_audio
+      has_audio=$(LC_ALL=C ffprobe -v error -select_streams a -show_entries stream=index \
+        -of csv=p=0 "$src" </dev/null)
+
+      CUR="$((i+1))/$n Encode: $src"
+      echo "[$((i+1))/$n] Encode: $src"
+      local audio_in=() amap=() ain=()
+      if [ -n "$has_audio" ]; then
+        amap=(-map 0:v:0 -map 0:a:0 -af "$af" -shortest)
+      else
+        # Keine Audiospur: stille Quelle, -shortest beendet mit dem Video
+        echo "Hinweis: $src hat keine Audiospur - erzeuge Stille."
+        ain=(-f lavfi -i "anullsrc=channel_layout=stereo:sample_rate=48000")
+        amap=(-map 0:v:0 -map 1:a:0 -shortest)
+      fi
+
+      ffmpeg -nostdin -y -loglevel error -stats \
+        -fflags +genpts -err_detect ignore_err \
+        -i "$src" ${ain[@]+"${ain[@]}"} \
+        -vf "$vf" "${amap[@]}" \
+        -c:v libx264 -preset ultrafast -crf 18 \
+        -g 48 -keyint_min 48 -sc_threshold 0 \
+        -c:a pcm_s16le -ar 48000 -ac 2 \
+        "$seg" </dev/null
+      status=$?
+      if [ $status -ne 0 ] || [ ! -s "$seg" ]; then
+        echo "Fehler beim Encodieren von '$src' (ffmpeg exit code: $status)" >&2
+        return 1
+      fi
+      _concat_line "$seg" >> "$listfile"
+    done
+  fi
+
+  CUR="Zusammenfügen"
+  echo "Füge zusammen -> $outputfile"
+  if [ "$copy_mode" -eq 1 ]; then
+    ffmpeg -nostdin -y -loglevel warning \
+      -f concat -safe 0 -i "$listfile" \
+      -c copy -movflags +faststart "$outputfile" </dev/null
+  else
+    # Video unverändert übernehmen, Audio einmalig durchgehend nach AAC
+    # codieren (verhindert Timestamp-Sprünge an den Dateigrenzen).
+    ffmpeg -nostdin -y -loglevel warning \
+      -f concat -safe 0 -i "$listfile" \
+      -c:v copy -c:a aac -b:a 192k -ar 48000 -ac 2 \
+      -movflags +faststart "$outputfile" </dev/null
+  fi
+  status=$?
+
+  if [ $status -eq 0 ] && [ -s "$outputfile" ]; then
+    echo "$outputfile created"
+  else
+    echo "Fehler beim Erstellen von $outputfile (ffmpeg exit code: $status)" >&2
+    return 1
+  fi
+}
+
+mergemp4() (
+	set -uo pipefail
+	shopt -s nocaseglob nullglob
+	WORK_DIR=""; CUR=""
+	cleanup() { [ -n "${WORK_DIR:-}" ] && rm -rf "$WORK_DIR"; return 0; }
+	trap cleanup EXIT
+	trap 'echo "Abgebrochen (bei: ${CUR:-Start})." >&2; exit 130' INT TERM HUP
+	_mergemp4_impl "$@"
+)
+
+# ---- makeMonochromMP4 (mit Ton, ohne 30-fps-JPG-Flut, ohne Re-Pick-Fehler) ----
+makeMonochromMP4() (
+	find . -maxdepth 1 -type f -iname '*.mp4' -not -name '*monochrome*' -not -name '*color*' -print0 \
+	| while IFS= read -r -d '' file; do
+		file=${file#./}
+		tmp=$(mktemp -d ./.mono.XXXXXX) || continue
+		fps=$(ffprobe -v error -select_streams v:0 -show_entries stream=r_frame_rate -of csv=p=0 "$file" </dev/null \
+			| awk -F/ '{ if ($2=="" || $2==0) print $1; else printf "%.3f", $1/$2 }')
+		[ -n "$fps" ] || fps=30
+		IM=(mogrify -limit memory 1GiB -limit map 2GiB -limit disk 8GiB)
+		if ffmpeg -nostdin -y -v error -i "$file" -q:v 2 "$tmp/image_%08d.jpg" \
+		&& find "$tmp" -name 'image_*.jpg' -print0 | xargs -0 -r -n 100 -P "$(nproc)" "${IM[@]}" -monochrome \
+		&& find "$tmp" -name 'image_*.jpg' -print0 | xargs -0 -r -n 100 -P "$(nproc)" "${IM[@]}" -dither FloydSteinberg -remap pattern:gray50 \
+		&& ffmpeg -nostdin -y -v error -framerate "$fps" -i "$tmp/image_%08d.jpg" -i "$file" \
+			-map 0:v -map '1:a?' -c:v libx265 -pix_fmt yuv420p -tag:v hvc1 -c:a copy -shortest "$tmp/out.mp4" \
+		&& [ -s "$tmp/out.mp4" ]; then
+			mv -n -- "$tmp/out.mp4" "$file-monochrome.mp4" && mv -n -- "$file" "$file-color.mp4"
+		else
+			echo "FEHLER bei $file" >&2
+		fi
+		rm -rf "$tmp"
+	done
+)
+
+# ---- web2ipfs (TLS-Prüfung an, eigener IPNS-Schlüssel, validierte Eingabe) ----
+web2ipfs() (
+	SITE=${1:-}; MODE=${2:-}; MIRROR=${3:-}
+	SITE=$(printf '%s' "$SITE" | sed -E 's#^https?://##I' | cut -d'/' -f1)
+	if ! [[ $SITE =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?$ ]] || [[ $SITE == *..* ]]; then
+		echo "ungültige Domain: '$SITE'" >&2; exit 1
+	fi
+	work=$(mktemp -d) || exit 1
+	trap 'rm -rf "$work"' EXIT
+	cd "$work" || exit 1
+	opts=(--keep-session-cookies -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)"
+	      --save-cookies "$work/cookies.txt" -m --level=10 --convert-links)
+	[ "${WEB2IPFS_INSECURE:-0}" = 1 ] && opts+=(--no-check-certificate)
+	if [ "$MODE" = "--silent" ]; then wget "${opts[@]}" "http://$SITE" >/dev/null 2>&1
+	else wget "${opts[@]}" "http://$SITE"; fi
+	[ -d "$SITE" ] || { echo "Download fehlgeschlagen" >&2; exit 1; }
+	ID=$("$IPFS" add -r -Q -- "$SITE")
+	valid_cid "$ID" || { echo "ipfs add fehlgeschlagen" >&2; exit 1; }
+	if [ "$MIRROR" = "--mirror" ] || [ "$MODE" = "--mirror" ]; then
+		key="web2ipfs-$(printf '%s' "$SITE" | tr -c 'A-Za-z0-9' '_')"
+		"$IPFS" key list | grep -qx "$key" || "$IPFS" key gen "$key" >/dev/null
+		( timeout 600 "$IPFS" name publish --allow-offline --key="$key" "$ID" >/dev/null 2>&1 & )
+	fi
+	mkdir -p "$RUN" "$LOGDIR"; touch "$LOGDIR/ipfs-ids.log"
+	if ! grep -qxF "$ID" "$LOGDIR/ipfs-ids.log"; then
+		echo "http://localhost:8080/ipfs/$ID https://ipfs.io/ipfs/$ID"
+		echo "$ID" >> "$LOGDIR/ipfs-ids.log"
+		echo "$ID" > /tmp/lastId.txt
+	else
+		echo "- no changes -"
+	fi
+)
+
+#######################################################################
+# backup2ipfs (integriert): nur "rebuild" und "move".
+# Entfallen: pin/redundancy/clean/daemon/delete/import/copy, gpg-Modus, QR-Code,
+# Tor-Host, firefox-Start, ZIP, sshpass (mit fest eingetragenem Passwort).
+#######################################################################
+html_esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
+cnt_m3u()  { sort -u "$1" 2>/dev/null | grep -c Qm; }
+# ipfs-urls.txt: Zeilenformat "<cid>;<pfad>". Ältere Zeilen "<cid>;<pfad>;/ipfs/<cid>" (drittes Feld ist redundant)
+# werden beim Lesen/Zusammenführen auf zwei Felder gekürzt; Kommentarzeilen bleiben.
+# Bestehende ipfs-urls.txt (data, data-archive-online) einmalig auf "<cid>;<pfad>" kürzen und Doppelte entfernen
+migrate_urls() (
+	n=0
+	while IFS= read -r -d '' f; do
+		tmp=$(mktemp) || continue
+		norm_urls < "$f" | awk '!s[$0]++' > "$tmp"
+		if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then cat "$tmp" > "$f" && n=$((n + 1)); fi
+		rm -f "$tmp"
+	done < <(find "$MUSIC/data" "$MUSIC/data-archive-online" -type f -name ipfs-urls.txt -print0 2>/dev/null)
+	log "migrate-urls: $n Datei(en) gekürzt"
+)
+norm_urls() { awk -F';' 'BEGIN{OFS=";"} /^#/{print; next} NF>=2{print $1,$2; next} {print}'; }
+
+# rebuild: Dateien aus ipfs-urls.txt im aktuellen Ordner per ipfs get wiederherstellen
+b2i_rebuild() (
+	[ -f ipfs-urls.txt ] || exit 0
+	cp -f ipfs-urls.txt ipfs-urls.txt.tmp && mv -f ipfs-urls.txt.tmp ipfs-urls.txt
+	only_mp3=0
+	cfg moveExported 1 && [[ $PWD == *export* ]] && only_mp3=1
+	grep -v '^#' ipfs-urls.txt | sort -R | while IFS=';' read -r id path _; do
+		valid_cid "$id" || continue
+		[ -n "$path" ] || continue
+		# Pfade stammen aus Fremddaten: keine absoluten Pfade, kein ".." (sonst Schreiben außerhalb)
+		if [[ $path == /* ]] || [[ "/$path/" == */../* ]]; then log "rebuild: unsicherer Pfad verworfen: $path"; continue; fi
+		[ "$only_mp3" -eq 1 ] && [[ ${path,,} != *mp3* ]] && continue
+		echo "$path"
+		mkdir -p -- "$(dirname -- "$path")"
+		[ -e "$path" ] || timeout 600 "$IPFS" get -o "$path" "$id"
+	done
+	exit 0
+)
+
+# Zustand der Website (index.html für Audio/Video) aus data/.<md5> bauen und veröffentlichen.
+# Nutzt Variablen von b2i_move: work, md5, thisSearch, icon-Datei; cwd = $MUSIC.
+b2i_publish() {
+	local dd="data/.$md5" files='' link m3uMp3 m3uMp4 c3 c4 act iconIPFS ipns ipfsAddress archive js title hp real addr ic th
+	mkdir -p "$dd"
+	cp "$SEARCH" "$dd/"
+	touch "$dd/ipfs-urls.txt"
+	grep -i '\.mp[34]' ipfs-urls.txt >> "$dd/ipfs-urls.txt"
+	norm_urls < "$dd/ipfs-urls.txt" | sort -u > "$dd/.ipfs-urls.tmp" && mv "$dd/.ipfs-urls.tmp" "$dd/ipfs-urls.txt"
+	[ -e "$work/ipfs-urls-pic.png" ] && mv "$work/ipfs-urls-pic.png" "$dd/"
+	rm -f ipfs-urls.txt ipfsAddress.txt icon.txt ipfs-urls-pic.png
+
+	# Playlisten (relativ: ../CID) und lokale audio.m3u für den Zufallsplayer
+	{ echo "#EXTM3U"; grep -i '\.mp3' "$dd/ipfs-urls.txt" | sort -k2 -t ';' | uniq \
+		| awk -F';' '{p=$2; sub(/^\.\//,"",p); print "#EXTINF:0, " p; print "../" $1}'; } > "$dd/ipfs-urls.audio.m3u"
+	if [ "$(head -n1 "$SEARCH" | tr -d '[:space:]')" = '@' ]; then
+		sort -R "$dd/ipfs-urls.audio.m3u" > "$dd/.m3u.tmp" && mv "$dd/.m3u.tmp" "$dd/ipfs-urls.audio.m3u"
+	fi
+	{ echo "#EXTM3U"; grep -i '\.mp4' "$dd/ipfs-urls.txt" | grep -vi '\.mp3' | sort -k2 -t ';' | uniq \
+		| awk -F';' '{p=$2; sub(/^\.\//,"",p); print "#EXTINF:0, " p; print "../" $1}'; } > "$dd/ipfs-urls.video.m3u"
+	sed 's/^\.\.\//\/ipfs\//; s/^\/ipfs/http:\/\/127.0.0.1:8080\/ipfs/' "$dd/ipfs-urls.audio.m3u" > "$dd/audio.m3u"
+
+	while IFS= read -r link; do files+="<a href=\"$link\"></a>"; done < <(grep '^Qm' "$dd/ipfs-urls.txt" | awk -F';' '{print "/ipfs/" $1}')
+	m3uMp3=$("$IPFS" add -rwQ "$dd/ipfs-urls.audio.m3u" 2>/dev/null | tail -n1)
+	m3uMp4=$("$IPFS" add -rwQ "$dd/ipfs-urls.video.m3u" 2>/dev/null | tail -n1)
+	if ! valid_cid "$m3uMp3" || ! valid_cid "$m3uMp4"; then log "publish: ipfs add der Playlisten fehlgeschlagen"; return 1; fi
+	files+="<a href=\"../$m3uMp3/ipfs-urls.audio.m3u\"></a><a href=\"../$m3uMp4/ipfs-urls.video.m3u\"></a>"
+	printf '%s\n%s\n' "$m3uMp3" "$m3uMp4" > "$dd/m3u.txt"
+	c3=$(cnt_m3u "$dd/ipfs-urls.audio.m3u"); c4=$(cnt_m3u "$dd/ipfs-urls.video.m3u"); act=$((c3 + c4))
+
+	# QR-Code ipfs-urls.png (im Musikordner): Link zur eigenen IPNS-Adresse über Tor/Orbot
+	if command -v qrencode >/dev/null 2>&1; then
+		local tor hid
+		tor=$({ cat /var/lib/tor/hidden_service/hostname 2>/dev/null || sudo -n cat /var/lib/tor/hidden_service/hostname 2>/dev/null; } | tr -d '[:space:]')
+		hid=$("$IPFS" id -f="<id>" 2>/dev/null)
+		if [[ $tor =~ ^[a-z2-7]{16,56}\.onion$ ]] && valid_peer "$hid"; then
+			qrencode -o ipfs-urls.png "use Orbot (https://play.google.com/store/apps/details?id=org.torproject.android) for: http://$tor/ipns/$hid" \
+				&& "$IPFS" add -rwQ ipfs-urls.png >/dev/null 2>&1
+		else
+			log "QR-Code übersprungen: Tor-Hostname (/var/lib/tor/hidden_service/hostname) oder ipfs-ID nicht verfügbar"
+		fi
+	else
+		log "QR-Code übersprungen: qrencode nicht installiert"
+	fi
+
+	if [ -e "$dd/ipfs-urls-pic.png" ]; then
+		iconIPFS=$("$IPFS" add -rwQ "$dd/ipfs-urls-pic.png" 2>/dev/null | tail -n1)
+		rm -f "$dd/ipfs-urls-pic.png"
+		[ -n "$iconIPFS" ] && echo "$iconIPFS" > "$dd/icon.txt"
+	fi
+	[ "$act" -gt 0 ] || return 0
+
+	th=$(printf '%s' "$thisSearch" | html_esc)
+	js=$(js_cid)
+	local jsx=""; [ -n "$js" ] && jsx="<script src=\"../$js/ipfs-urls.js\" defer=\"defer\"></script>"
+	local tile_style='text-decoration: none; color: rgba(231,233,234, 1.0);'
+	tile() {   # $1=Adresse $2=Titel(HTML) $3=Audio $4=Video $5=Icon-CID
+		printf '<a href="../%s/index[mediaURL].html" target="_self" style="%s"><div style="float: left; margin: 1px; padding: 10px; border: 1px solid #808080; width:200px; height:250px;-moz-border-radius:15px;-webkit-border-radius:15px;border-radius:15px;"><div style="height:50px;">%s<br>[<span style="text-decoration: none; color: orange;">%s</span><!-- -->|<span style="text-decoration: none; color: yellow;">%s</span><!-- -->]</div>' "$1" "$tile_style" "$2" "$3" "$4"
+		[ -n "$5" ] && printf '<br><br><img class="img" style="box-shadow: 1px 1px #000000; display: block;margin-left: auto;margin-right: auto;" src="../%s/ipfs-urls-pic.png" border="1"><br>' "$5"
+		printf '</div></a>\n'
+	}
+	{
+		cat <<EOF
+<!DOCTYPE html>
+<html>
+<head prefix="og: https://ogp.me/ns#">
+<meta charset="utf-8"/>
+<title> Ripfs - $th </title>
+<meta property="og:title" content="Ripfs - $th" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta property="og:image" content="/ipfs/$iconIPFS/ipfs-urls-pic.png" />
+<style>
+.img { width: 180px; height: 120px; border:2px solid #fff; -moz-box-shadow: 10px 10px 5px #ccc; -webkit-box-shadow: 10px 10px 5px #ccc; box-shadow: 10px 10px 5px #ccc; -moz-border-radius:25px; -webkit-border-radius:25px; border-radius:25px; }
+video { object-fit: cover; width: 30vw; height: 30vh; position: relative; top: 0; left: 0; }
+</style>
+</head>
+<body style="background-color: rgba(50,50,50, 1.0)">
+$jsx
+<script>function goHome() { var backLength= window.history.length-1; history.go(-backLength); }</script>
+<div width="100%"><span style="color: white; display: block">
+<div style="margin: 1px; padding: 10px; border: 2px solid #ffffff; position: fixed; top:5px; z-index:3; background-color: rgba(0,0,0, 1.0);box-shadow: 2px 2px #888888;-moz-border-radius:10px;-webkit-border-radius:10px;border-radius:10px;">[<a href="#" onClick="goHome()" target="_self" style="text-decoration: none; color: white;background-color: rgba(0,0,0, 1.0);"> Home </a>] | [<a href="#" onclick="history.back()" target="_self" style="text-decoration: none; color: white;background-color: rgba(0,0,0, 1.0);"> Back </a>] | [<a href="index.html" target="_self" style="text-decoration: none; color: orange;background-color: rgba(0,0,0, 1.0); [fontweightAudio]"> Audio </a>] | [<a href="index-v.html" target="_self" style="text-decoration: none; color: yellow;background-color: rgba(0,0,0, 1.0); [fontweightVideo]"> Video </a>] <br><br></div>
+<div style="margin: 1px; padding: 10px; border: 2px solid #ffffff; position: fixed; top:50px; z-index:3; background-color: rgba(0,0,0, 1.0);box-shadow: 2px 2px #888888;-moz-border-radius:25px;-webkit-border-radius:25px;border-radius:25px;">
+<b><span style="color: white">$th<br>[<span style="text-decoration: none; color: orange;">$c3</span><!-- -->|<span style="text-decoration: none; color: yellow;">$c4</span><!-- -->]</span></b><br><br>
+EOF
+		ic=$(cat "$dd/icon.txt" 2>/dev/null)
+		[ -n "$ic" ] && printf '<div style="background-image: url('"'"'/ipfs/%s/ipfs-urls-pic.png'"'"');  background-repeat: no-repeat; background-position: center;">\n' "$ic"
+		printf '<[mediaType] controls="conrols" type="[mediaType]/mpeg" id="audioSource" src="../[M3U]" autoplay preload="auto">not supported?</[mediaType]><br><br>\n'
+		[ -n "$ic" ] && printf '</div>\n'
+		printf '</div>\n<div style="position: fixed; top:250px; height:50px;z-index:2; background-color: rgba(0, 0, 0, 1.0);"></div>\n'
+		printf '<div style="position: relative; top:250px; z-index:1">\n'
+
+		# Kacheln der anderen Sammlungen (Symlinks in data/)
+		while IFS= read -r hp; do
+			real=$(readlink -f "$hp")
+			addr=$(tail -n1 "$hp/ipfsAddress.txt" 2>/dev/null)
+			title=$(sed 's/+/ /g' "$hp/ipfs-urls-import-searchlist.txt" 2>/dev/null | head -n1)
+			local h3 h4; h3=$(cnt_m3u "$hp/ipfs-urls.audio.m3u"); h4=$(cnt_m3u "$hp/ipfs-urls.video.m3u")
+			[ -n "$title" ] && [ -n "$addr" ] && [ $((h3 + h4)) -gt 0 ] || continue
+			if [[ $real != *"$md5"* ]]; then
+				ic=$(cat "$hp/icon.txt" 2>/dev/null)
+				if [ -z "$ic" ] && [ -e "$hp/ipfs-urls-pic.png" ]; then
+					ic=$("$IPFS" add -rwQ "$hp/ipfs-urls-pic.png" 2>/dev/null | tail -n1)
+					rm -f "$hp/ipfs-urls-pic.png"; [ -n "$ic" ] && echo "$ic" > "$hp/icon.txt"
+				fi
+				tile "$addr" "$(printf '%s' "$title" | html_esc)" "$h3" "$h4" "$ic"
+			else
+				ic=$(cat "$dd/icon.txt" 2>/dev/null)
+				printf '<a href="index[mediaURL].html" target="_self" style="text-decoration: none; color: white"><div style="float: left; margin: 1px; padding: 10px; border: 1px solid #ffffff; width:200px; height:250px; background-color: rgba(0,0,0, 1.0);-moz-border-radius:15px;-webkit-border-radius:15px;border-radius:15px;"><div style="height:50px;">%s<br>[<span style="text-decoration: none; color: orange;">%s</span><!-- -->|<span style="text-decoration: none; color: yellow;">%s</span><!-- -->]</div>' "$th" "$c3" "$c4"
+				[ -n "$ic" ] && printf '<br><br><img class="img" style="box-shadow: 1px 1px #000000; display: block;margin-left: auto;margin-right: auto;" src="../%s/ipfs-urls-pic.png" border="1"><br>' "$ic"
+				printf '</div></a>\n'
+			fi
+		done < <(find data/ -mindepth 1 -maxdepth 1 -type l | sort)
+
+		if cfg showArchiveOnline 1; then
+			printf '<br />\n<hr width=100%%></hr>\n--- Archive ---\n<hr width=100%%></hr>\n'
+			while IFS= read -r hp; do
+				addr=$(tail -n1 "$hp/ipfsAddress.txt" 2>/dev/null)
+				title=$(sed 's/+/ /g' "$hp/ipfs-urls-import-searchlist.txt" 2>/dev/null | head -n1)
+				local a3 a4; a3=$(cnt_m3u "$hp/ipfs-urls.audio.m3u"); a4=$(cnt_m3u "$hp/ipfs-urls.video.m3u")
+				[ -n "$title" ] && [ -n "$addr" ] && [ $((a3 + a4)) -gt 0 ] || continue
+				tile "$addr" "$(printf '%s' "$title" | html_esc)" "$a3" "$a4" "$(cat "$hp/icon.txt" 2>/dev/null)"
+			done < <(find data-archive-online/ -mindepth 1 -maxdepth 1 -type d | sort)
+		fi
+		printf '</div>\n%s' "$files"
+		[ -n "$js" ] && printf '<a href="../%s/ipfs-urls.js"></a>' "$js"
+		printf '</body></html>\n'
+	} > "$work/index.html"
+
+	# Audio- und Video-Variante erzeugen
+	mkdir -p "$work/media"
+	sed 's/\[mediaType\]/audio/g; s/\[mediaURL\]//g; s/\[fontweightAudio\]/font-weight: bolder/g; s/\[fontweightVideo\]//g' "$work/index.html" \
+		| sed "s#\[M3U\]#$m3uMp3/ipfs-urls.audio.m3u#g" > "$work/media/index.html"
+	sed 's/\[mediaType\]/video/g; s/\[mediaURL\]/-v/g; s/\[fontweightAudio\]//g; s/\[fontweightVideo\]/font-weight: bolder/g' "$work/index.html" \
+		| sed "s#\[M3U\]#$m3uMp4/ipfs-urls.video.m3u#g" > "$work/media/index-v.html"
+
+	if [ "$(cfgv handleFriendsData)" != 3 ] && cfg shareData 1; then
+		archive=$("$IPFS" add -rQ data-archive-online/ 2>/dev/null | tail -n1)
+		[ -n "$archive" ] && echo "$archive" > "$work/media/archive.txt"
+		cfg shareFriends 1 && cp friends.txt "$work/media/" 2>/dev/null
+	fi
+	ipns=$("$IPFS" add -rQ "$work/media/" 2>/dev/null | tail -n1)
+	valid_cid "$ipns" || { log "publish: ipfs add der Website fehlgeschlagen"; return 1; }
+	echo "$ipns" > /tmp/lastId.txt          # wird von job_snapshot gelesen
+
+	mkdir -p "$work/redir"
+	printf '<html><head><script>if (window.location.href != "/ipfs/%s/index.html") {window.location.href = "/ipfs/%s/index.html";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="/ipfs/%s/index.html"></a></body></html>\n' "$ipns" "$ipns" "$ipns" > "$work/redir/index.html"
+	ipfsAddress=$("$IPFS" add -rwQ "$work/redir/index.html" 2>/dev/null | tail -n1)
+	valid_cid "$ipfsAddress" || { log "publish: ipfs add der Weiterleitung fehlgeschlagen"; return 1; }
+	timeout 300 "$IPFS" name publish "$ipfsAddress" >/dev/null 2>&1 || log "publish: ipfs name publish fehlgeschlagen/Zeitüberschreitung"
+	echo "$ipns" >> "$dd/ipfsAddress.txt"
+	printf '<html><head><script>if (window.location.href != "http://%s:8080/ipfs/%s/index.html") {window.location.href = "http://%s:8080/ipfs/%s/index.html";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="/ipfs/%s/index.html"></a></body></html>\n' "$HOSTNAME" "$ipns" "$HOSTNAME" "$ipns" "$ipns" > "$MUSIC/ipfs-urls-local.html"
+	return 0
+}
+
+# move: alles unter .import in IPFS ablegen (Quelle wird gelöscht), URL-Liste + Website erzeugen.
+# Rückgabe 0 = alles ok; 1 = es blieben Dateien übrig (Fehler) -> Aufrufer hebt .import auf.
+b2i_move() (
+	cd "$MUSIC" || exit 1
+	[ -d .import ] || { log "move: .import fehlt"; exit 1; }
+	[ -s "$SEARCH" ] || { log "move: ipfs-urls-import-searchlist.txt fehlt/leer - Abbruch"; exit 1; }
+	work=$(mktemp -d) || exit 1
+	trap 'rm -rf "$work"' EXIT
+	fail=0
+
+	urls=""
+	if [ -f ipfs-urls.txt ]; then
+		cp -f ipfs-urls.txt ipfs-urls.txt.tmp && mv -f ipfs-urls.txt.tmp ipfs-urls.txt
+		urls=$(grep -v '^#' ipfs-urls.txt | grep Qm | sort | uniq)
+	fi
+
+	# Icon (180x120) aus einem zufälligen mp4
+	if [ ! -e ipfs-urls-pic.png ]; then
+		mp4=$(find .import/ -iname '*.mp4' | shuf -n1)
+		if [ -n "$mp4" ]; then
+			mkdir -p "$work/ic" && cp -- "$mp4" "$work/ic/in.mp4"
+			( cd "$work/ic" && ffmpeg -nostdin -v error -i in.mp4 -t 01:00 -r 1 pic-%04d.png )
+			big=$(ls -S "$work"/ic/pic-*.png 2>/dev/null | head -n1)
+			[ -n "$big" ] && convert -limit memory 1GiB -limit map 2GiB "$big" -auto-orient -gravity center -resize 180x120 -background black -extent 180x120 "$work/ipfs-urls-pic.png"
+		fi
+	fi
+
+	# mkv -> mp4 (das mkv entfällt danach; es wurde ohnehin nie in den Playlisten verwendet)
+	find .import/ -mindepth 1 -type f -iname '*.mkv' -print0 | while IFS= read -r -d '' item; do
+		ffmpeg -nostdin -v error -i "$item" -c copy "$item.mp4" && rm -f -- "$item"
+	done
+
+	: > "$work/new.urls"
+	while IFS= read -r -d '' item; do
+		[ -s "$item" ] || continue                       # leere Dateien überspringen
+		id=$("$IPFS" add -Q "$item" 2>/dev/null | tail -n1)
+		if valid_cid "$id"; then
+			rm -f -- "$item"
+			printf '%s;%s\n' "$id" "$item" >> "$work/new.urls"
+			echo "done $item"
+		else
+			echo "error: $item" >&2; fail=1
+		fi
+	done < <(find ./.import/ -mindepth 1 -type f -not -name '*.m3u' -not -name 'ipfs-urls.*' -not -name '#*' \
+		-not -path '*ipfs-urls.nosync*' -not -name '*.part' -print0 | shuf -z)
+
+	{
+		cat <<'EOH'
+#######################################################################
+# created with ripfsd.sh (backup2ipfs integrated)
+#
+# format of the lines below:  <ipfs-cid>;<local path>
+#
+# store this file on your local system and run:
+#   ripfsd.sh rebuild
+#
+# That's all!
+#######################################################################
+EOH
+		{ printf '%s\n' "$urls"; cat "$work/new.urls"; } | grep Qm | norm_urls | sort -u
+	} > ipfs-urls.txt
+
+	thisSearch=$(cat "$SEARCH" | sed 's/\+/\ /g' | sed 's/\"//g' | sed 's/\//\_/g' | sed 's/\./\_/g' | head -n1)
+	md5=$(cat "$SEARCH" | sed 's/\+/\ /g' | md5sum | cut -d' ' -f1)
+	b2i_publish || fail=1
+	[ "$fail" -eq 0 ]
+)
+
+#######################################################################
+# Jobs (jede Funktion läuft in einer Subshell: exit/cd bleiben lokal)
+#######################################################################
+
+#######################################################################
+# Versionskontrolle: lokale Version <-> GitHub, Update bei kleinerer lokaler Version
+#######################################################################
+script_version() { grep -m1 -E '^RIPFSD_VERSION=' "$1" 2>/dev/null | cut -d= -f2 | tr -d "\"' \r"; }
+ver_gt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" = "$1" ]; }   # $1 > $2 ?
+
+update_fetch() {       # $1 = Zieldatei
+	local repo branch file tok url
+	repo=$(cfgv updateRepo); branch=$(cfgv updateBranch); branch=${branch:-main}
+	file=$(cfgv updateFile); file=${file:-ripfsd.sh}
+	if [ -n "${RIPFSD_UPDATE_URL:-}" ]; then              # nur für Tests
+		curl -fsS -m 60 -o "$1" "$RIPFSD_UPDATE_URL"; return
+	fi
+	[[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { log "update: updateRepo fehlt/ungültig (owner/repo)"; return 1; }
+	[[ $branch =~ ^[A-Za-z0-9._/-]+$ && $branch != *..* ]] || { log "update: updateBranch ungültig"; return 1; }
+	[[ $file =~ ^[A-Za-z0-9._/-]+$ && $file != *..* ]]     || { log "update: updateFile ungültig"; return 1; }
+	local C=(curl -fsS --proto =https --proto-redir =https --tlsv1.2 -m 60 --max-filesize 5000000 -o "$1")
+	tok=$(tr -d '[:space:]' < "$HOME/.config/ripfsd/github.token" 2>/dev/null)
+	if [ -n "$tok" ]; then      # privates Repo: API mit Token (Token nie in der Prozessliste)
+		url="https://api.github.com/repos/$repo/contents/$file?ref=$branch"
+		printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github.raw+json"\n' "$tok" | "${C[@]}" -K - "$url"
+	else
+		"${C[@]}" "https://raw.githubusercontent.com/$repo/$branch/$file"
+	fi
+}
+
+job_update() (         # stündlich; Intervall: updateInterval in Stunden (0 = aus); $1=1 erzwingt die Prüfung (Handaufruf)
+	force=${1:-0}
+	hrs=$(cfgv updateInterval | tr -dc '0-9')
+	[ -z "$hrs" ] && cfg updateCheck 0 && hrs=0          # alte Configs: updateCheck:0 ohne updateInterval bleibt "aus"
+	hrs=$((10#${hrs:-24}))
+	if [ "$hrs" -eq 0 ]; then
+		[ "$force" = 1 ] || exit 0
+		log "update: automatische Prüfung ist aus (updateInterval:0) - manuelle Prüfung läuft"
+	fi
+	stamp="$MUSIC/.update-last-check"
+	if [ "$force" != 1 ] && [ -f "$stamp" ]; then
+		age=$(( $(date +%s) - $(stat -c %Y "$stamp") ))
+		[ "$age" -lt $((hrs * 3600 - 300)) ] && exit 0
+	fi
+	tmp=$(mktemp -d) || exit 1
+	trap 'rm -rf "$tmp"' EXIT
+	update_fetch "$tmp/new.sh" || { log "update: Download fehlgeschlagen"; exit 1; }
+	touch "$stamp"
+	rv=$(script_version "$tmp/new.sh"); lv=$RIPFSD_VERSION
+	[[ $rv =~ ^[0-9]+(\.[0-9]+){1,3}$ ]] || { log "update: keine gültige Version auf GitHub gefunden"; exit 1; }
+	if ! ver_gt "$rv" "$lv"; then log "update: aktuell (lokal $lv, GitHub $rv)"; exit 0; fi
+	log "update: lokal $lv < GitHub $rv - prüfe und installiere"
+
+	# Prüfungen, bevor irgendetwas ersetzt wird
+	head -n1 "$tmp/new.sh" | grep -q '^#!/bin/bash' || { log "update: abgebrochen (kein bash-Script)"; exit 1; }
+	bash -n "$tmp/new.sh"                            || { log "update: abgebrochen (Syntaxfehler)"; exit 1; }
+	[ "$(bash "$tmp/new.sh" version 2>/dev/null)" = "$rv" ] || { log "update: abgebrochen (Selbsttest fehlgeschlagen)"; exit 1; }
+
+	# Sicherung der aktuellen Version (die letzten 5 bleiben)
+	mkdir -p "$MUSIC/script-backups"
+	cp -p -- "$SELF" "$MUSIC/script-backups/ripfsd.sh.$lv"
+	ls -1t "$MUSIC/script-backups"/ripfsd.sh.* 2>/dev/null | tail -n +6 | while IFS= read -r o; do rm -f -- "$o"; done
+
+	# Austausch per mv (neue Inode): das laufende Script wird dadurch nicht mitten im Lesen verändert
+	if [ -w "$SELF" ] && [ -w "$(dirname "$SELF")" ]; then
+		cp -- "$tmp/new.sh" "$SELF.new" && chmod 755 "$SELF.new" && mv -f -- "$SELF.new" "$SELF"
+	else
+		sudo -n cp -- "$tmp/new.sh" "$SELF.new" && sudo -n chmod 755 "$SELF.new" && sudo -n mv -f -- "$SELF.new" "$SELF"
+	fi || { log "update: Installation fehlgeschlagen (keine Schreibrechte auf $SELF, sudo -n nicht möglich?)"; exit 1; }
+	cmp -s "$tmp/new.sh" "$SELF" || { log "update: Installation nicht verifizierbar"; exit 1; }
+	log "update: $lv -> $rv installiert (Sicherung: script-backups/ripfsd.sh.$lv); Neustart folgt, sobald kein Import läuft"
+	touch "$RUN/restart.pending"
+)
+
+# Neustart erst, wenn nichts Laufendes unterbrochen wird
+restart_idle() { [ -z "$(find "$MUSIC" -maxdepth 1 \( -name '*RUNNING*' -o -name 'ipfs-urls.IMPORT-*' \) -print -quit 2>/dev/null)" ]; }
+
+restart_self() {
+	log "ripfsd: starte mit neuer Version neu"
+	rm -f "$RUN/restart.pending"
+	local p
+	for p in "${PIDS[@]}"; do kill -- "-$p" 2>/dev/null || kill "$p" 2>/dev/null; done
+	sleep 2
+	shopt -s execfail
+	RIPFSD_RESTART=1 exec bash "$SELF" daemon
+	log "ripfsd: Neustart fehlgeschlagen"; exit 1
+}
+
+job_fetch_js() (       # stündlich + kurz nach dem Start: JavaScript aus IPFS holen und lokal als toolipfs.js speichern
+	f="$MUSIC/toolipfs.js"
+	[ -s "$f" ] && exit 0
+	cid=$(js_cid) || exit 0
+	tmp="$MUSIC/.toolipfs.js.part"
+	rm -rf "$tmp"
+	# jsCid ist ein Ordner mit ipfs-urls.js (so wird es auch von der Website eingebunden); notfalls direkt eine Datei
+	if timeout 600 "$IPFS" get -o "$tmp" "$cid/ipfs-urls.js" >/dev/null 2>&1 && [ -f "$tmp" ] && [ -s "$tmp" ]; then :
+	else
+		rm -rf "$tmp"
+		timeout 600 "$IPFS" get -o "$tmp" "$cid" >/dev/null 2>&1
+	fi
+	if [ -f "$tmp" ] && [ -s "$tmp" ]; then
+		mv -f "$tmp" "$f" && log "toolipfs.js aus IPFS geholt ($cid)"
+	else
+		rm -rf "$tmp"; log "toolipfs.js: $cid/ipfs-urls.js nicht abrufbar (Daemon offline oder CID auf keinem Knoten vorhanden?)"; exit 1
+	fi
+)
+
+job_fetch_notes() (    # stündlich + kurz nach dem Start: toolipfs.png sicherstellen (lokal + in IPFS)
+	f="$MUSIC/toolipfs.png"; stored="$MUSIC/.notes.cid"
+	[ -s "$MUSIC/notes.jpg" ] && [ ! -e "$f" ] && mv -n -- "$MUSIC/notes.jpg" "$f"      # alten Namen übernehmen
+	cid=$(notes_cid) || exit 0
+	# 1) Datei fehlt lokal -> aus IPFS holen und pinnen
+	if [ ! -s "$f" ]; then
+		tmp="$MUSIC/.toolipfs.png.part"; rm -f "$tmp"
+		if timeout 600 "$IPFS" get -o "$tmp" "$cid" >/dev/null 2>&1 && [ -s "$tmp" ]; then
+			mv -f "$tmp" "$f" && log "toolipfs.png aus IPFS geholt ($cid)"
+			"$IPFS" pin add "$cid" >/dev/null 2>&1
+		else
+			rm -f "$tmp"; log "toolipfs.png: $cid nicht abrufbar (Daemon offline oder CID auf keinem Knoten vorhanden?)"; exit 1
+		fi
+	fi
+	# 2) Datei ist lokal da, aber (noch) nicht in IPFS gespeichert -> ohne Namen/Wrapper hinzufügen
+	pinned() { "$IPFS" pin ls -t recursive "$1" >/dev/null 2>&1; }
+	pinned "$cid" && exit 0
+	old=$(cat "$stored" 2>/dev/null); [ -n "$old" ] && pinned "$old" && exit 0
+	new=$("$IPFS" add -Q "$f" 2>/dev/null | tail -n1)          # ohne -w: nur der Dateiinhalt, kein Ordner/Dateiname
+	valid_cid "$new" || { log "toolipfs.png: ipfs add fehlgeschlagen (Daemon läuft nicht?)"; exit 1; }
+	echo "$new" > "$stored"
+	log "toolipfs.png in IPFS gespeichert: $new"
+	[ "$new" = "$cid" ] || log "WARNUNG: CID der lokalen toolipfs.png ($new) weicht von notesCid ($cid) ab - notesCid in ripfs.conf anpassen"
+)
+
+job_duckdns() (       # */15
+	tok=$(tr -dc 'A-Za-z0-9-' < "$HOME/.config/duckdns.token" 2>/dev/null)
+	[ -n "$tok" ] || { log "DuckDNS: kein Token in ~/.config/duckdns.token"; exit 0; }
+	printf 'url="https://www.duckdns.org/update?domains=m3u&token=%s&ip="\n' "$tok" \
+		| curl -fsS --noproxy duckdns.org -m 30 -o "$LOGDIR/duck-m3u.log" -K -
+)
+
+job_autofriends() (   # */5
+	[ -e "$MUSIC/friends.txt" ] && exit 0
+	touch "$MUSIC/friends.txt"
+	me=$(cat "$MUSIC/ripfs-id.txt" 2>/dev/null)
+	"$IPFS" pin ls -t recursive -q 2>/dev/null | tail -n 100 \
+	| while read -r p; do
+		valid_cid "$p" || continue
+		timeout 120 "$IPFS" routing findprovs "$p" 2>/dev/null || timeout 120 "$IPFS" dht findprovs "$p" 2>/dev/null
+	done | grep -E "$PEER_RE" \
+	| { if [ -n "$me" ]; then grep -vxF "$me"; else cat; fi; } | sort -u >> "$MUSIC/friends.txt"
+)
+
+job_chmod() (         # jede Minute
+	[ -e "$MUSIC/chmod.txt" ] && exit 0
+	touch "$MUSIC/chmod.txt"
+	find "$MUSIC" -mindepth 2 -empty -delete
+	fix_perms "$MUSIC"
+)
+
+job_monochrome() (    # jede Minute
+	d="$MUSIC/mp4-to-monochrome"
+	[ -n "$(find "$d" -maxdepth 1 -type f -iname '*.mp4' -not -name '*monochrome*' -not -name '*color*' -print -quit 2>/dev/null)" ] || exit 0
+	recent "$d" 15 && exit 0
+	cd "$d" && makeMonochromMP4
+)
+
+job_fill_random() (   # jede Minute
+	cfg fillRandomList 1 && cfg playRandomMusic 1 || exit 0
+	d="$MUSIC/randomPlay/ripfsPlayer"
+	mkdir -p "$d"
+	find "$d" -mmin +10 -iname audio.m3u -exec rm -f {} \; -exec touch {} \;
+	pgrep -x mpg123 >/dev/null && exit 0
+	find "$MUSIC/data/" -name audio.m3u -exec cat {} + 2>/dev/null | m3u_filter | sort -R | uniq > "$d/.audio.m3u.tmp"
+	mv -f "$d/.audio.m3u.tmp" "$d/audio.m3u"
+)
+
+job_kill_player() (   # jede Minute
+	sleep 30
+	if pgrep -f 'mpg123.*audio.m3u' >/dev/null \
+	&& [ -z "$(find "$MUSIC/randomPlay/" -iname audio.m3u -print -quit 2>/dev/null)" ]; then
+		echo "$(date '+%F %T') mpg123 wird gestoppt: keine audio.m3u in randomPlay" >> "$LOGDIR/music.log"
+		if cfg playerSudo 1; then sudo -n pkill -x mpg123; else pkill -x mpg123; fi   # mit sudo gestartet = Prozess gehört root
+	fi
+)
+
+job_archive() (       # stündlich (5.sh): inaktive data-Ordner ins Archiv, Quelle erst nach Verifikation löschen
+	SRC="$MUSIC/data"; DST="$MUSIC/data-archive-online"
+	verify() {
+		(cd "$1" && find -L . -type f -print0) | while IFS= read -r -d '' f; do
+			[ -e "$2/$f" ] || exit 1
+		done
+	}
+	recent "$SRC" 60 && exit 0
+	[ -n "$(find "$SRC" -iname ipfs-urls.txt -print -quit 2>/dev/null)" ] || exit 0
+	mkdir -p "$DST"
+	find "$SRC" -mindepth 1 -maxdepth 1 -type l -print0 | while IFS= read -r -d '' link; do
+		name=$(basename "$link")
+		[ -d "$link" ] || { echo "übersprungen (kaputter Link): $name" >&2; continue; }
+		echo "$name"
+		if [ -d "$DST/$name" ]; then
+			if [ -f "$link/ipfs-urls.txt" ]; then
+				touch "$DST/$name/ipfs-urls.txt"
+				norm_urls < "$link/ipfs-urls.txt" | grep -vxFf <(norm_urls < "$DST/$name/ipfs-urls.txt") >> "$DST/$name/ipfs-urls.txt"
+			fi
+			cp -avLnr "$link"/. "$DST/$name"/
+		else
+			cp -avLr "$link" "$DST"/ || { echo "FEHLER beim Kopieren: $name" >&2; continue; }
+		fi
+		if ! verify "$link" "$DST/$name"; then
+			echo "FEHLER: Archiv unvollständig, Quelle bleibt: $name" >&2; continue
+		fi
+		rm -f -- "$link"/* 2>/dev/null
+		rm -f -- "$link"
+	done
+)
+
+job_push_list() (     # stündlich
+	[ -s "$MUSIC/my.txt" ] && [ ! -s "$LIST" ] && cat "$MUSIC/my.txt" >> "$LIST"
+)
+
+job_files2dir() (     # */5
+	d="$MUSIC/files2dir"
+	automation_on || exit 0
+	[ -n "$(find "$d" -maxdepth 1 -type f -name '*.mp*' -print -quit 2>/dev/null)" ] || exit 0
+	recent "$d" 10 && exit 0
+	command -v detox >/dev/null 2>&1 && detox --special -r "$d"
+	find "$d" -maxdepth 1 -type f -name '*.mp*' -print0 | while IFS= read -r -d '' f; do
+		b=$(basename "$f"); stem=${b%%.*}
+		[ -n "$stem" ] || continue
+		echo "$stem"
+		mkdir -p "$d/$stem" && mv -n -- "$f" "$d/$stem/"
+	done
+)
+
+job_publish_id() (    # stündlich
+	id=$("$IPFS" id -f="<id>" 2>/dev/null)
+	valid_peer "$id" || { log "ripfs-id: ipfs liefert keine gültige ID - Datei bleibt unverändert"; exit 0; }
+	printf '%s\n' "$id" > "$MUSIC/.ripfs-id.tmp" && mv -f "$MUSIC/.ripfs-id.tmp" "$MUSIC/ripfs-id.txt"
+)
+
+job_recognize() (     # */15 (2.sh): nichts wird mehr ungeprüft gelöscht
+	IN="$MUSIC/mp3-in"; OUT="$MUSIC/mp3-out"; UNK="$MUSIC/mp3-unknown"
+	command -v songrec >/dev/null 2>&1 || { log "songrec fehlt"; exit 0; }
+	mkdir -p "$OUT" "$UNK"
+	while :; do
+		file=$(find "$IN" -type f -iname '*.mp3' -not -name output-show.mp4.mp3 -mmin +5 | head -n1)
+		[ -n "$file" ] || break
+		sh=$(songrec recognize "$file" | sed 's/\//\_/g' | sed 's/\./\_/g')
+		newfo=""; newfi=""
+		if [ -n "$sh" ]; then
+			newfo=$(echo "$sh"|rev|cut -d'-' -f2-|rev|sed 's/\ $//g')
+			newfi=$(if [ $(echo "$sh"|grep track|wc -l) -gt 0 ];then echo "$sh"|rev|cut -d'/' -f1|rev|sed 's/track//g' | cut -d'.' -f1;fi)$(echo "$sh"|cut -d'-' -f2-)
+		fi
+		ok=0
+		if [ -n "$newfo" ] && [ -n "$newfi" ]; then
+			echo "$newfo - $newfi"
+			mkdir -p "$OUT/$newfo"
+			dest="$OUT/$newfo/$newfi.mp3"
+			if [ -e "$dest" ] && ! cmp -s "$file" "$dest"; then dest="$OUT/$newfo/$newfi.$(date +%s).mp3"; fi
+			if cp -- "$file" "$dest" && cmp -s "$file" "$dest"; then
+				ok=1
+				jpg="${dest%.mp3}.jpg"
+				url=$(songrec audio-file-to-recognized-song "$dest" | grep image | grep coverarthq | cut -d':' -f2- | cut -d',' -f1 | head -n1)
+				if [ -n "$url" ]; then
+					echo "$url" | xargs -r wget -q -O "$jpg"
+					if [ -s "$jpg" ]; then
+						md5=$(md5sum "$jpg" | cut -d' ' -f1)
+						mv -f -- "$jpg" "$(dirname "$dest")/$md5.jpg"
+					else rm -f -- "$jpg"; fi
+				fi
+			fi
+		fi
+		if [ "$ok" -eq 1 ]; then
+			rm -f -- "$file" || break
+		else
+			echo "nicht erkannt/kopiert: $file" >&2
+			mv -n -- "$file" "$UNK/$(date +%s%N)-$(basename "$file")" || break
+		fi
+	done
+	find "$IN" -type f -not -iname '*.mp3' -mmin +60 -delete
+	find "$IN" -mindepth 1 -empty -mmin +60 -delete
+)
+
+job_apt() (           # täglich 00:00
+	export DEBIAN_FRONTEND=noninteractive
+	sudo -n apt-get -y update && sudo -n apt-get -y upgrade
+)
+
+job_space() (         # */5 (3.sh): Pin-Bereinigung mit Sicherungen
+	KEEP="$RUN/keep.txt"
+	trap 'rm -f "$KEEP"' EXIT
+	value=$(cfgv maxSpace | tr -dc '0-9')
+	if [ -z "$value" ] || [ "$value" -lt 1 ] || [ "$value" -gt 100 ]; then
+		log "maxSpace in ripfs.conf fehlt/ungültig - Abbruch"; exit 1
+	fi
+	if automation_on; then
+		USED=$(used_pct)
+		[ -n "$USED" ] || { log "df-Fehler"; exit 1; }
+		if [ "$USED" -gt "$value" ]; then
+			rm -f "$F_STOP"
+			if cfg autoSnapshot 2 && [ -d "$MUSIC/snapshot/ipfs/" ]; then
+				find "$MUSIC/snapshot/ipfs/" -maxdepth 1 -delete
+			fi
+			pins=$("$IPFS" pin ls -t recursive -q) || { log "ipfs pin ls fehlgeschlagen - Abbruch"; exit 1; }
+			: > "$KEEP"
+			find "$MUSIC/" -name ipfs-urls.txt -exec cat {} \; >> "$KEEP"
+			find "$MUSIC/" -name ipfsAddress.txt -exec cat {} \; >> "$KEEP"
+			find "$MUSIC/" -name icon.txt -exec cat {} \; >> "$KEEP"
+			find "$MUSIC/" -name m3u.txt -exec cat {} \; >> "$KEEP"
+			find "$MUSIC/" -name index.html -exec cat {} \; >> "$KEEP"
+			[ -s "$KEEP" ] || { log "keep.txt leer - nichts wird gelöscht"; exit 1; }
+			excl=(-e "$JS_CID_DEFAULT" -e QmTCb9Xag5JZNH869f8YKnGTWjRu1a8rNhXw5ti5XREo5i)
+			for x in "$(js_cid)" "$(notes_cid)" "$(cat "$MUSIC/.notes.cid" 2>/dev/null)"; do [ -n "$x" ] && excl+=(-e "$x"); done
+			printf '%s\n' "$pins" | grep -v -F "${excl[@]}" \
+			| while IFS= read -r id; do
+				[ -n "$id" ] || continue
+				grep -qF -- "$id" "$KEEP" || "$IPFS" pin rm "$id"
+			done
+			rm -f "$KEEP"
+			# Freundes-Archiv nur zum Löschen übergeben, wenn es Dateien enthält; sonst direkt Speicher freigeben
+			if cfg cleanFriendsData 1 && [ -n "$(find "$MUSIC/friends-archive" -type f -print -quit 2>/dev/null)" ]; then
+				mkdir -p "$MUSIC/delete-from-ipfs"
+				mv -- "$MUSIC/friends-archive" "$MUSIC/delete-from-ipfs/friends-archive.$(date +%s)" && mkdir -p "$MUSIC/friends-archive"
+			else
+				"$IPFS" repo gc
+			fi
+		fi
+	fi
+	if cfg restartEngine 1; then
+		USED=$(used_pct)
+		[ -n "$USED" ] && [ "$USED" -le "$value" ] && rm -f "$F_START"
+	fi
+)
+
+job_mark_import() (   # */15
+	find "$MUSIC/data/" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print0 | while IFS= read -r -d '' d; do
+		recent "$d" 5 && continue      # nicht mitten im Schreiben wegziehen
+		dest="$MUSIC/import/$(basename "$d")"
+		[ -e "$dest" ] && dest="$dest.$(date +%s)"
+		mv -n -- "$d" "$dest"
+	done
+)
+
+job_motion_start() ( [ -e "$MUSIC/STOP-MOTION" ] && [ ! -e "$MUSIC/START-MOTION" ] && { touch "$MUSIC/START-MOTION"; sudo -n motion; } )
+job_motion_stop()  ( [ ! -e "$MUSIC/STOP-MOTION" ] && [ -e "$MUSIC/START-MOTION" ] && { touch "$MUSIC/STOP-MOTION"; sudo -n pkill -x motion; } )
+job_motion_init()  ( [ ! -e "$MUSIC/STOP-MOTION" ] && [ ! -e "$MUSIC/START-MOTION" ] && touch "$MUSIC/START-MOTION" "$MUSIC/STOP-MOTION" )
+
+job_smb() (           # Watchdog für samba
+	systemctl list-unit-files smbd.service 2>/dev/null | grep -q smbd || exit 0
+	systemctl is-active --quiet smbd || { log "smbd war down - Neustart"; sudo -n systemctl restart smbd; }
+)
+
+job_cam_import() (    # jede Minute
+	cfg autoimport_CAM 1 || exit 0
+	mapfile -d '' -t files < <(find "$MUSIC/CAM" -type f -mmin +5 -print0)
+	[ "${#files[@]}" -gt 0 ] || exit 0
+	dir="$MUSIC/import/MC-$(date +%Y-%m-%d_%H-%M-%S)"
+	mkdir -p "$dir"
+	for f in "${files[@]}"; do mv -n -- "$f" "$dir/" 2>/dev/null || sudo -n mv -n -- "$f" "$dir/"; done
+)
+
+job_clean_filenames() ( # */15 (6.sh): a.b.c -> a.c, nie überschreiben
+	DIR="$MUSIC/clean-filenames"
+	find "$DIR" -type f -not -iname '*3dsbs*' -not -name '.*' -iname '*.*.*' -mmin +1 -print0 \
+	| while IFS= read -r -d '' old; do
+		d=$(dirname "$old"); b=$(basename "$old")
+		ext="${b##*.}"; stem="${b%%.*}"          # a.b.c -> a.c
+		target="$d/$stem.$ext"; n=1
+		while [ -e "$target" ]; do target="$d/${stem}_$n.$ext"; n=$((n+1)); done
+		echo "$old -> $target"
+		mv -n -- "$old" "$target" || echo "FEHLER: $old" >&2
+	done
+)
+
+job_slices() (        # jede Minute
+	d="$MUSIC/10s-slices"
+	[ -n "$(find "$d" -maxdepth 1 -type f -print -quit 2>/dev/null)" ] || exit 0
+	recent "$d" 1 && exit 0
+	find "$d" -maxdepth 1 -type f -mmin +1 -iname '*.mp4' -print0 | while IFS= read -r -d '' file; do
+		tmp=$(mktemp -d "$d/.slice.XXXXXX") || continue
+		if ffmpeg -nostdin -fflags +genpts -i "$file" -c:v libx264 -g 1 -c:a aac -f segment -segment_time 10 \
+			-segment_format_options movflags=+frag_keyframe+empty_moov -reset_timestamps 1 "$tmp/output%09d.mp4" \
+			&& [ -n "$(find "$tmp" -name 'output*.mp4' -size +0 -print -quit)" ]; then
+			rm -f -- "$file" && mkdir -p -- "$file" && mv -- "$tmp"/output*.mp4 "$file"/
+		else
+			echo "FEHLER: $file bleibt erhalten" >&2
+		fi
+		rm -rf "$tmp"
+	done
+)
+
+job_delete_ipfs() (   # */5
+	d="$MUSIC/delete-from-ipfs"
+	recent "$d" 10 && exit 0
+	[ -n "$(find "$d" -name ipfs-urls.txt -print -quit 2>/dev/null)" ] || exit 0
+	find "$d" -type f -not -name ipfs-urls.txt -delete
+	find "$d" -name ipfs-urls.txt -print0 | while IFS= read -r -d '' file; do
+		cut -d';' -f1 "$file" | while IFS= read -r dat; do
+			valid_cid "$dat" || continue
+			"$IPFS" pin rm "$dat" 2>/dev/null
+		done
+		rm -f -- "$file"
+	done
+	find "$d" -type l -delete
+	find "$d" -mindepth 1 -empty -delete
+	"$IPFS" repo gc
+)
+
+job_concat_mp4() (    # */5
+	automation_on || exit 0
+	base="$MUSIC/concat-mp4"
+	[ -n "$(find "$base" -mindepth 2 -type f -mmin +5 -print -quit 2>/dev/null)" ] || exit 0
+	[ -z "$(find "$base" -mindepth 2 -type f -mmin -5 -print -quit 2>/dev/null)" ] || exit 0
+	find "$base" -mindepth 1 -maxdepth 1 -type d -print0 | while IFS= read -r -d '' path; do
+		name=$(basename "$path")
+		recent "$path" 5 && continue
+		[ "$(find "$path" -maxdepth 1 -type f -iname '*.mp4' -not -name output.mp4 | wc -l)" -ge 2 ] || continue
+		( cd "$path" && mergemp4 ) >> "$LOGDIR/merge.log" 2>&1 || { log "merge fehlgeschlagen: $name"; continue; }
+		[ -s "$path/output.mp4" ] || continue
+		dest="$base/$name.mp4"; [ -e "$dest" ] && dest="$base/$name.$(date +%s).mp4"
+		mv -n -- "$path/output.mp4" "$dest" || continue
+		find "$path" -maxdepth 1 -type f -iname '*.mp4' -delete   # nur die Eingaben, nicht "rm *"
+		rmdir "$path" 2>/dev/null
+	done
+)
+
+job_data2web() (      # stündlich
+	d="$MUSIC/data2web"
+	old_exists "$d" 5 || exit 0
+	recent "$d" 5 && exit 0
+	[ -e "$d/index.html" ] && exit 0
+	id=$(find "$d" -mindepth 1 -maxdepth 1 -print0 | xargs -0 "$IPFS" add -rwQ 2>/dev/null | tail -n1)
+	valid_cid "$id" || { log "data2web: ipfs add fehlgeschlagen"; exit 1; }
+	h=$(hostname)
+	printf '<html><head><script>if (window.location.href != "http://%s:8080/ipfs/%s/") {window.location.href = "http://%s:8080/ipfs/%s/";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="/ipfs/%s/index.html"></a></body></html>\n' \
+		"$h" "$id" "$h" "$id" "$id" > "$d/.index.html.tmp" && mv "$d/.index.html.tmp" "$d/index.html"
+)
+
+job_friends() (       # */15 (4.sh): Fremddaten werden validiert, begrenzt und nicht als 777 abgelegt
+	FA="$MUSIC/friends-archive"
+	[ "$(find "$FA" -type f 2>/dev/null | wc -l)" -eq 0 ] && [ "$(wc -l < "$MUSIC/friends.txt" 2>/dev/null || echo 0)" -gt 0 ] || exit 0
+	maxb=$(cfgv maxFriendBytes | tr -dc '0-9'); maxb=$((10#${maxb:-5368709120}))   # 0 = kein Limit
+	tmp=$(mktemp -d) || exit 1
+	trap 'rm -rf "$tmp"' EXIT
+	find "$FA" -type l -delete; find "$FA" -mindepth 1 -empty -delete
+	: > "$tmp/ff"
+	while IFS= read -r friend; do
+		valid_peer "$friend" || { log "Freund ungültig, übersprungen: ${friend:0:20}"; continue; }
+		ipns=$(timeout 600 "$IPFS" name resolve "$friend") || continue
+		echo "$ipns"
+		timeout 600 "$IPFS" get -o "$tmp/index.html" "$ipns/index.html" >/dev/null 2>&1 || continue
+		cid=$(cut -d'/' -f3 "$tmp/index.html" | grep -E "$CID_RE" | head -n1)
+		valid_cid "$cid" || continue
+		echo "$cid"
+		timeout 600 "$IPFS" get -o "$tmp/archive.txt" "$cid/archive.txt" >/dev/null 2>&1 || continue
+		timeout 600 "$IPFS" get -o "$tmp/ff.part" "$cid/friends.txt" >/dev/null 2>&1 && cat "$tmp/ff.part" >> "$tmp/ff"
+		out=$(head -n1 "$tmp/archive.txt" | tr -d '[:space:]')
+		valid_cid "$out" || { log "archive.txt von $friend enthält keine gültige CID"; continue; }
+		if [ "$maxb" -gt 0 ]; then
+			size=$(timeout 120 "$IPFS" files stat --format='<cumulsize>' "/ipfs/$out" 2>/dev/null)
+			if [ -z "$size" ] || [ "$size" -gt "$maxb" ] 2>/dev/null; then
+				log "Freund $friend: Größe ${size:-unbekannt} > Limit - übersprungen"; continue
+			fi
+		fi
+		mkdir -p "$FA/$friend"
+		timeout 600 "$IPFS" get -o "$FA/$friend/" "$out"
+		rsync -rt --size-only --ignore-existing --safe-links "$FA/$friend/" "$MUSIC/global-archive/"
+	done < "$MUSIC/friends.txt"
+	fix_perms "$FA"
+	if cfg shareFriends 1; then
+		me=$(cat "$MUSIC/ripfs-id.txt" 2>/dev/null)
+		cat "$tmp/ff" "$MUSIC/friends.txt" | grep -E "$PEER_RE" | sort -u \
+			| { if valid_peer "$me"; then grep -vxF "$me"; else cat; fi; } > "$tmp/friends.new"
+		[ -s "$tmp/friends.new" ] && cp "$tmp/friends.new" "$MUSIC/friends.txt"
+	fi
+	case "$(cfgv handleFriendsData)" in
+		1) dest="$MUSIC/import/" ;;
+		2) dest="$MUSIC/export/" ;;
+		3) dest="$MUSIC/data-archive-online/" ;;
+		*) dest="" ;;
+	esac
+	[ -n "$dest" ] && find "$MUSIC/global-archive" -mindepth 1 -maxdepth 1 -exec mv -n {} "$dest" \;
+)
+
+job_friends_reset() ( # jede Minute ("manual syn of friends")
+	[ -e "$MUSIC/friends-synced" ] && exit 0
+	touch "$MUSIC/friends-synced"
+	rm -rf "$MUSIC/friends-archive"; mkdir -p "$MUSIC/friends-archive"
+)
+job_daily_sync()    ( cfg dailySyncFriends 1 && rm -f "$MUSIC/friends-synced" )
+job_random_friends() ( cfg randomFriends 1 && [ "$(wc -l < "$MUSIC/friends.txt" 2>/dev/null || echo 0)" -eq 0 ] && rm -f "$MUSIC/friends.txt" )
+
+job_create_all() (    # jede Minute
+	cfg createMp3Sampler 1 || exit 0
+	[ ! -e "$SEARCH" ] && [ ! -s "$LIST" ] && automation_on || exit 0
+	[ -z "$(find "$MUSIC/import" -type f -print -quit 2>/dev/null)" ] || exit 0
+	d="$MUSIC/import/@"; mkdir -p "$d"
+	: > "$d/.ipfs-urls.txt"
+	find "$MUSIC/data" "$MUSIC/data-archive-online" -name ipfs-urls.txt -exec cat {} + >> "$d/.ipfs-urls.txt" 2>/dev/null
+	grep -E '\.mp3(;|$)' "$d/.ipfs-urls.txt" | norm_urls | sort -R | uniq | head -n 10 > "$d/ipfs-urls.txt"
+	rm -f "$d/.ipfs-urls.txt"                            # Hilfsdatei, soll nicht mit in IPFS landen
+	cp "$MUSIC/toolipfs.png" "$d/" 2>/dev/null
+)
+
+job_convert_3d() (    # jede Minute
+	command -v convert-2-3d.sh >/dev/null 2>&1 || exit 0
+	cd "$MUSIC/convert-2-3d/" || exit 0
+	find . -type f -not -iname '*sbs*' -iname '*.mp4' -print0 | while IFS= read -r -d '' file; do
+		convert-2-3d.sh "$file" && rm -f -- "$file" || echo "FEHLER: $file bleibt erhalten" >&2
+	done
+)
+
+job_convert_x265() (  # jede Minute
+	cd "$MUSIC/convert-2-x265/" || exit 0
+	find . -type f -not -iname '*h265*' -iname '*.mp4' -print0 | while IFS= read -r -d '' file; do
+		if ffmpeg -nostdin -y -i "$file" -vcodec libx265 "$file.h265.partial.mp4" && [ -s "$file.h265.partial.mp4" ]; then
+			mv -f -- "$file.h265.partial.mp4" "$file.h265.mp4" && rm -f -- "$file"
+		else
+			rm -f -- "$file.h265.partial.mp4"; echo "FEHLER: $file bleibt erhalten" >&2
+		fi
+	done
+)
+
+convert_dir() {       # $1=Ordner $2=Zielendung $3...=ffmpeg-Optionen
+	local d=$1 ext=$2 f; shift 2
+	[ -n "$(find "$d" -type f -not -iname "*.$ext" -print -quit 2>/dev/null)" ] || return 0
+	recent "$d" 10 && return 0
+	find "$d" -type f -mmin +5 -not -iname "*.$ext" -print0 | while IFS= read -r -d '' f; do
+		if ffmpeg -nostdin -y -i "$f" "$@" "$f.$ext" && [ -s "$f.$ext" ]; then rm -f -- "$f"
+		else rm -f -- "$f.$ext"; echo "FEHLER: $f bleibt erhalten" >&2; fi
+	done
+	find "$d" -mindepth 1 -empty -delete
+}
+job_convert_mp3() ( convert_dir "$MUSIC/convert-2-mp3/" mp3 -codec:a libmp3lame -qscale:a 0 )
+job_convert_mp4() ( convert_dir "$MUSIC/convert-2-mp4/" mp4 -vcodec libx264 -acodec aac )
+
+job_move_exported() ( # */15
+	cfg moveExported 1 || exit 0
+	[ -n "$(find "$MUSIC/exported/" -type f -not -name .syncStatus -print -quit 2>/dev/null)" ] || exit 0
+	symbolizer "$MUSIC/exported/" "$MUSIC/mp3-in/" blackhole
+)
+
+job_snapshot() (      # jede Minute (8.sh)
+	RUNF="$MUSIC/snapshot.RUNNING"
+	[ ! -e "$F_START" ] && [ ! -e "$RUNF" ] && [ ! -e "$F_SNAP" ] && [ -e /tmp/lastId.txt ] || exit 0
+	id=$(head -n1 /tmp/lastId.txt | tr -d '[:space:]')
+	valid_cid "$id" || { log "snapshot: /tmp/lastId.txt enthält keine gültige CID"; exit 0; }
+	touch "$F_SNAP" "$RUNF"; trap 'rm -f "$RUNF"' EXIT
+	path="$MUSIC/snapshot"; mkdir -p "$path/data" "$path/archive"; cd "$path" || exit 1
+	[ -d "$MUSIC/data-backups" ] && cp -avlnr "$MUSIC/data-backups/." data/
+	[ -d "$MUSIC/data-archive-online" ] && cp -avlnr "$MUSIC/data-archive-online/." archive/
+	wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
+		-m --convert-links --page-requisites -nH --level=3 "http://127.0.0.1:8080/ipfs/$id/index.html"
+	printf '<html><head><script>window.location.href = "ipfs/%s/index.html";</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="ipfs/%s/index.html">START</a></body></html>\n' "$id" "$id" > index.html
+	cp index.html "index-$(date +%s).html"
+)
+
+job_auto_snapshot() ( cfg autoSnapshot 1 || cfg autoSnapshot 2 && rm -f "$F_SNAP" )
+
+job_backup() (        # stündlich: hardlink-Backups
+	B="$MUSIC/data-backups"; mkdir -p "$B"
+	prev=$(find "$B" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -n | tail -n1)
+	new=$(date +%s)
+	opt=(); [ -n "$prev" ] && opt=(--link-dest="$B/$prev")
+	rsync -aL "${opt[@]}" "$MUSIC/data/" "$B/$new/" || log "Backup-rsync meldete Fehler"
+)
+job_backup_prune() (  # stündlich: nach Ordnername (Zeitstempel), nicht nach mtime der Dateien
+	B="$MUSIC/data-backups"; now=$(date +%s)
+	mapfile -t dirs < <(find "$B" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | grep -E '^[0-9]+$' | sort -n)
+	keep=2; total=${#dirs[@]}
+	for ((i=0; i<total-keep; i++)); do
+		[ $((now - dirs[i])) -gt 86400 ] && rm -rf -- "$B/${dirs[i]}"
+	done
+	find "$B" -mindepth 1 -empty -delete
+)
+
+job_snapshot_import() ( # */5
+	automation_on || exit 0
+	d="$MUSIC/snapshot-import"; r="$MUSIC/snapshotImport.RUNNING"
+	[ ! -e "$r" ] || exit 0
+	[ -n "$(find "$d" -type f -mmin +15 -name 'Qm*' -print -quit 2>/dev/null)" ] || exit 0
+	touch "$r"; trap 'rm -f "$r"' EXIT
+	find "$d" -mindepth 1 -type d -name 'Qm*' -exec rm -rf {} +
+	find "$d" -type f -mmin +15 -name 'Qm*' -exec "$IPFS" add {} \; -delete
+)
+
+job_import_shazam() ( # */15
+	cfg importShazam 1 || exit 0
+	recent "$MUSIC/mp3-out" 60 && exit 0
+	old_exists "$MUSIC/mp3-out" 60 || exit 0
+	find "$MUSIC/mp3-out" -mindepth 1 -maxdepth 1 -exec mv -n {} "$MUSIC/import/" \;
+)
+
+job_dvd() (           # jede Minute
+	sleep 30
+	CDF="$MUSIC/CD-IMPORT.RUNNING"; DVF="$MUSIC/DVD-IMPORT.RUNNING"
+	[ ! -e "$CDF" ] && [ ! -e "$DVF" ] || exit 0
+	disc_present || exit 0
+	title=$(lsblk -n -o LABEL,UUID /dev/sr0 2>/dev/null | head -n1 | sed 's/[[:space:]]*$//')
+	folder=$(lsblk -n -o LABEL /dev/sr0 2>/dev/null | head -n1 | sed 's/[[:space:]]*$//')
+	[ -n "$folder" ] || exit 0
+	sf=$(safe_name "$folder"); st=$(safe_name "$title")
+	[ -n "$sf" ] && [ -n "$st" ] || exit 0
+	[ -e "$MUSIC/DVDs/$sf/$st.mp4" ] && exit 0
+	touch "$DVF"; trap 'rm -f "$DVF"' EXIT
+	mkdir -p "$MUSIC/DVDs/$sf" "$MUSIC/.DVDs/$sf"
+	if HandBrakeCLI --no-dvdnav -O --main-feature --input /dev/sr0 --output "$MUSIC/.DVDs/$sf/$st.mp4" \
+		--format av_mp4 --optimize --encoder x264 --encoder-tune film --encoder-level 3.1 --encoder-preset fast \
+		--two-pass --quality 20 --vfr --audio-lang-list ger,eng,\* --aname German,English,\* --aencoder fdk_aac --ab 128 --markers \
+		>> "$MUSIC/DVDs/$sf/import.log" 2>&1; then
+		eject /dev/sr0
+		rsync -a "$MUSIC/.DVDs/$sf" "$MUSIC/DVDs/"
+	else
+		log "HandBrake fehlgeschlagen: $sf"; eject /dev/sr0
+	fi
+	rm -rf "$MUSIC/.DVDs/$sf"
+)
+
+job_dvd_move() (
+	[ ! -e "$MUSIC/CD-IMPORT.RUNNING" ] && [ ! -e "$MUSIC/DVD-IMPORT.RUNNING" ] && cfg autoimport_DVD 1 || exit 0
+	recent "$MUSIC/DVDs" 10 && exit 0
+	old_exists "$MUSIC/DVDs" 10 || exit 0
+	find "$MUSIC/DVDs" -mindepth 1 -maxdepth 1 -exec mv -n {} "$MUSIC/import/" \;
+)
+
+job_cd() (            # jede Minute
+	sleep 30
+	CDF="$MUSIC/CD-IMPORT.RUNNING"; DVF="$MUSIC/DVD-IMPORT.RUNNING"
+	[ ! -e "$CDF" ] && [ ! -e "$DVF" ] || exit 0
+	disc_present || exit 0
+	title=$(lsblk -n -o LABEL /dev/sr0 2>/dev/null | head -n1 | tr -d '[:space:]')
+	[ -z "$title" ] || exit 0          # mit Label = Daten-/Video-Disc, nicht Audio-CD
+	touch "$CDF"; trap 'rm -f "$CDF"' EXIT
+	d="$MUSIC/CDs/$(date +%s%N)"; mkdir -p "$d"; cd "$d" || exit 1
+	if cdparanoia -XYB; then
+		find . -iname '*.wav' -exec lame --r3mix {} \; -delete
+	else
+		log "cdparanoia fehlgeschlagen"
+	fi
+	eject /dev/sr0                      # immer auswerfen, sonst Endlos-Wiederholung jede Minute
+	find "$MUSIC/CDs/" -mindepth 1 -empty -delete
+)
+
+job_cd_move() (
+	[ ! -e "$MUSIC/CD-IMPORT.RUNNING" ] && [ ! -e "$MUSIC/DVD-IMPORT.RUNNING" ] || exit 0
+	recent "$MUSIC/CDs" 10 && exit 0
+	old_exists "$MUSIC/CDs" 10 || exit 0
+	case "$(cfgv autoimport_CD)" in
+		2) dest="$MUSIC/mp3-in/" ;;
+		1) dest="$MUSIC/import/" ;;
+		*) exit 0 ;;
+	esac
+	find "$MUSIC/CDs" -mindepth 1 -maxdepth 1 -exec mv -n {} "$dest" \;
+)
+
+job_export() (        # */5: eine Runde, keine Endlosschleife mehr
+	automation_on || exit 0
+	e="$MUSIC/export"; EF="$MUSIC/ipfs-urls.EXPORT-RUNNING"
+	old_exists "$e" 5 || exit 0
+	recent "$e" 5 && exit 0
+	[ ! -e "$EF" ] || exit 0
+	touch "$EF"; trap 'rm -f "$EF"' EXIT
+	find "$e" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | shuf | while IFS= read -r name; do
+		automation_on || break
+		cd "$e/$name" || continue
+		b2i_rebuild
+		flatten_into "$e/$name" "$e/$name"
+		find "$e" -mindepth 1 -empty -delete
+		mv -n -- "$e/$name" "$MUSIC/exported/" && fix_perms "$MUSIC/exported"
+	done
+)
+
+make_links() (        # $1 = Basisordner; Menschen-lesbare Symlinks
+	cd "$1" 2>/dev/null || exit 0
+	find . -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | while IFS= read -r dir; do
+		grep -q '^Qm' "$dir/ipfs-urls.txt" 2>/dev/null || continue
+		if [ -n "$(tr -d '[:space:]' < "$dir/ipfs-urls-import-searchlist.txt" 2>/dev/null)" ]; then
+			data=$(head -n1 "$dir/ipfs-urls-import-searchlist.txt")
+		else data='no title'; fi
+		name=$(printf '%s' "$data" | sed 's/\///g; s/\./_/g; s/\r//g; s/:/-/g; s/ /+/g')
+		[ -n "$name" ] || continue
+		ln -s -- "$dir" "$name" 2>/dev/null
+	done
+)
+job_links_data()    ( make_links "$MUSIC/data" )
+job_links_archive() ( make_links "$MUSIC/data-archive-online" )
+
+job_stop_button() (   # jede Minute
+	[ -e "$F_STOP" ] && exit 0
+	touch "$F_START" "$F_STOP" "$F_ROT_LIST" "$F_ROT_DATA"
+)
+
+job_list_build() (    # jede Minute
+	[ ! -s "$LIST" ] && automation_on && [ ! -e "$F_ROT_LIST" ] || exit 0
+	touch "$LIST"
+	[ -n "$(ls -A "$MUSIC/data" 2>/dev/null)" ] || exit 0
+	find "$MUSIC/data" -mindepth 2 -name ipfs-urls-import-searchlist.txt -exec cat {} + 2>/dev/null | sort -u >> "$LIST"
+	touch "$F_ROT_DATA"
+)
+job_list_rotate() (   # jede Minute
+	[ -z "$(find "$MUSIC/import" -type f -print -quit 2>/dev/null)" ] && automation_on && [ ! -e "$F_ROT_DATA" ] || exit 0
+	find "$MUSIC/data" -mindepth 1 -maxdepth 1 -not -name '.*' -exec cp -avLnr {} "$MUSIC/import/" \;
+	touch "$F_ROT_LIST"
+)
+
+job_from_yt() (       # jede Minute (mit 30 s Versatz)
+	sleep 30
+	[ ! -e "$MUSIC/.import" ] && [ ! -e "$SEARCH" ] && ! import_flag && automation_on && [ -e "$F_YT" ] || exit 0
+	[ -z "$(find "$MUSIC/import" -print -quit -mindepth 1 2>/dev/null)" ] || exit 0
+	[ -s "$LIST" ] || exit 0
+	tail -n1 "$LIST" > "$SEARCH" && sed -i '$ d' "$LIST"
+	rm -f "$F_YT"; touch "$LIST"
+	sed -i 's/ /+/g' "$LIST"
+)
+
+job_yt_fetch() (      # jede Minute (7.sh)
+	! import_flag && [ ! -e "$F_YT" ] || exit 0
+	YF="$MUSIC/YT-DL-RUNNING"
+	mkdir -p "$MUSIC/.import"
+	touch "$F_YT" "$SEARCH"
+	sed -i 's/ /+/g' "$SEARCH"
+	cd "$MUSIC/.import" || exit 1
+	trap 'rm -f "$YF"' EXIT
+	while IFS= read -r search; do
+		[ -n "$search" ] || continue
+		touch "$YF"
+		yt-dlp --merge-output-format mp4 --recode-video mp4 -S "ext" --max-downloads 5 --audio-quality 0 --age-limit 0 \
+			--download-archive "$MUSIC/doneFile.log" "https://www.youtube.com/results?search_query=$(urlenc "$search")"
+		find "$MUSIC/.import/" -type f -regextype posix-extended -iregex '.*\.f[0-9]+(-[A-Za-z0-9]+)?\.[A-Za-z0-9]+' -delete
+		rm -f "$YF"
+	done < "$SEARCH"
+	rm -f "$F_SYNC"
+)
+
+job_nosync() ( mkdir -p -m 775 "$MUSIC/ipfs-urls.nosync" )
+
+job_import_prepare() ( # jede Minute
+	! import_flag && [ ! -e "$F_SYNC" ] || exit 0
+	PF="$MUSIC/ipfs-urls.IMPORT-PREPAIR"
+	touch "$F_SYNC" "$PF"; trap 'rm -f "$PF"' EXIT
+	[ -d "$MUSIC/.import" ] && symbolizer "$MUSIC/.import/" /tmp/ rebuild
+	sub=$(find "$MUSIC/.import" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | head -n1)
+	target="$MUSIC/.import"; [ -n "$sub" ] && target="$MUSIC/.import/$sub"
+	cd "$target" || exit 1
+	find . -mindepth 2 -name ipfs-urls.txt -exec cat {} + >> ipfs-urls.txt 2>/dev/null
+	touch ipfs-urls.txt
+	norm_urls < ipfs-urls.txt | sort -u > .ipfs-urls.txt.tmp && mv .ipfs-urls.txt.tmp ipfs-urls.txt
+	if b2i_rebuild; then flatten_into "$target" "$MUSIC/.import"; fi
+	find "$MUSIC/.import/" -type f -iname '*.mp4' -not -iname 'show*' -print0 | while IFS= read -r -d '' f; do
+		ffmpeg -nostdin -n -i "$f" -vn -ar 44100 -ac 2 -q:a 0 "$f.mp3"
+	done
+	touch "$MUSIC/ipfs-urls.IMPORT-GO"
+)
+
+job_trash() (         # stündlich
+	mkdir -p "$MUSIC/trash"
+	find "$MUSIC/trash/" -mindepth 1 -empty -delete
+	find "$MUSIC/trash/" -mindepth 1 -mmin +120 -delete
+)
+
+job_logrotate() (     # stündlich: Logs begrenzen
+	for f in "$LOGDIR"/*.log; do
+		[ -f "$f" ] || continue
+		if [ "$(stat -c %s "$f")" -gt 2097152 ]; then
+			tail -c 524288 "$f" > "$f.tmp" && cat "$f.tmp" > "$f" && rm -f "$f.tmp"
+		fi
+	done
+)
+
+#######################################################################
+# Import-Pipeline: 1.sh (Stage 1), 9.sh (A/V zusammenführen), Runner
+#######################################################################
+# Bildformat aus den ersten Bytes: jpg|png|gif|webp (leer = unbekannt)
+img_fmt() {
+	local h; h=$(head -c 12 -- "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+	case $h in
+		ffd8ff*)                  echo jpg ;;
+		89504e470d0a1a0a*)        echo png ;;
+		47494638*)                echo gif ;;
+		52494646????????57454250) echo webp ;;
+	esac
+}
+
+job_import_stage1() (  # 1.sh
+	[ -e "$MUSIC/ipfs-urls.IMPORT-go" ] || exit 0
+	rm -f "$MUSIC/ipfs-urls.IMPORT-go"
+	PRE="$MUSIC/ipfs-urls.IMPORT-pre"
+	touch "$PRE"; trap 'rm -f "$PRE"' EXIT
+	dir=$(find "$MUSIC/import/" -mindepth 1 -maxdepth 1 -type d -mmin +2 -printf '%f\n' | head -n1)
+	[ -n "$dir" ] || exit 0
+	printf '%s\n' "$dir" | sed 's/ /+/g' > "$SEARCH"
+	mkdir -p "$MUSIC/.import"
+	mv -n -- "$MUSIC/import/$dir" "$MUSIC/.import/" || exit 1
+	t="$MUSIC/.import/$dir"
+	mapfile -d '' -t imgs < <(find "$t" -type f \( -iname '*.jpg' -o -iname '*.png' -o -iname '*.jpeg' \) \
+		-not -name ipfs-urls-pic.png -not -name '*-r.jpg' -print0)
+	for f in "${imgs[@]}"; do
+		# Format anhand der ersten Bytes festlegen, nicht anhand der Endung (z. B. eine .jpg-Datei mit PNG-Inhalt);
+		# erzwungenes Format = kein Format-Sniffing bei Fremddateien
+		pfx=$(img_fmt "$f")
+		[ -n "$pfx" ] || { log "Bild übersprungen (unbekanntes Format): $f"; continue; }
+		src="$pfx:$f"; case $pfx in gif|webp) src="$pfx:$f[0]" ;; esac                  # nur das erste Bild
+		timeout 120 convert -limit memory 1GiB -limit map 2GiB -limit disk 4GiB "$src" -auto-orient \
+			-gravity center -resize 1280x720 -background black -extent 1280x720 "$f-r.jpg" && rm -f -- "$f"
+	done
+	mapfile -d '' -t rs < <(find "$t" -type f -iname '*-r.jpg' -print0 | sort -z)
+	if [ "${#rs[@]}" -gt 0 ]; then
+		printf '%s\0' "${rs[@]}" | xargs -0 cat -- \
+		| ffmpeg -probesize 100M -y -f image2pipe -framerate 1/10 -i - -map 0 -r 30 -c:v libx264 -pix_fmt yuv420p -brand mp42 \
+			"$t/show-$(date +%s%N).mp4"
+	fi
+	rm -f "$F_SYNC"
+)
+
+combine_av() (        # 9.sh
+	dir=$(find "$MUSIC/.import/" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | head -n1)
+	[ -n "$dir" ] || exit 0
+	cd "$MUSIC/.import/$dir/" || exit 1
+	[ -n "$(find . -maxdepth 1 -iname '*.mp3' -not -name output-show.mp4.mp3 -print -quit)" ] || exit 0
+	[ -n "$(find . -maxdepth 1 -iname 'show-*.mp4' -print -quit)" ] || exit 0
+	q() { printf "file '%s'\n" "${1//\'/\'\\\'\'}"; }
+	: > .video.txt; : > .audio.txt
+	for f in show-*.mp4; do q "$PWD/$f" >> .video.txt; done
+	for f in *.mp3; do [ "$f" = output-show.mp4.mp3 ] || q "$PWD/$f" >> .audio.txt; done
+	ffmpeg -nostdin -y -f concat -safe 0 -i .video.txt -c copy .video_all.mp4 \
+	&& ffmpeg -nostdin -y -f concat -safe 0 -i .audio.txt -c copy .audio_all.mp3 \
+	&& { rm -f output-show.mp4 output-show.mp4.mp3
+	     ffmpeg -nostdin -y -i .video_all.mp4 -i .audio_all.mp3 -c:v copy -c:a aac -map 0:v:0 -map 1:a:0 output-show.mp4; }
+	rm -f .video_all.mp4 .audio_all.mp3 .video.txt .audio.txt
+)
+
+# Fehlgeschlagenen Import aufheben: import-failed/<id>/ (Daten) + <id>.meta (Wiederholungen, Suchliste)
+park_failed() {        # $1 = Quelle (.import), $2 = bisherige Wiederholungsversuche
+	local id; id=$(date +%s%N)
+	mkdir -p "$MUSIC/import-failed"
+	mv -- "$1" "$MUSIC/import-failed/$id" || return 1
+	printf '%s\n%s\n' "${2:-0}" "$(head -n1 "$SEARCH" 2>/dev/null)" > "$MUSIC/import-failed/$id.meta"
+}
+
+# Fehlgeschlagene Importe erneut versuchen (importRetries Versuche, importRetryMinutes Pause)
+job_retry_failed() (   # */15
+	max=$(cfgv importRetries | tr -dc '0-9'); max=$((10#${max:-3}))
+	wait=$(cfgv importRetryMinutes | tr -dc '0-9'); wait=$((10#${wait:-60}))
+	[ "$max" -gt 0 ] || exit 0
+	F="$MUSIC/import-failed"; [ -d "$F" ] || exit 0
+	automation_on || exit 0
+	# Pipeline muss frei sein (wie beim normalen Start eines Imports)
+	import_flag && exit 0
+	[ ! -e "$MUSIC/.import" ] && [ ! -e "$SEARCH" ] || exit 0
+	find "$F" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | grep -E '^[0-9]+$' | sort -n | while IFS= read -r id; do
+		d="$F/$id"; meta="$F/$id.meta"; tries=0; sl=""; gaveup=0
+		if [ -f "$meta" ]; then
+			tries=$(sed -n 1p "$meta" | tr -dc '0-9'); tries=${tries:-0}; sl=$(sed -n 2p "$meta")
+			[ "$(sed -n 3p "$meta")" = gaveup ] && gaveup=1
+		else   # alter Eintrag ohne .meta: Suchliste = Name des einzigen Unterordners
+			[ "$(find "$d" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1 ] \
+				&& sl=$(find "$d" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sed 's/ /+/g')
+		fi
+		[ "$gaveup" -eq 0 ] || continue
+		if [ "$tries" -ge "$max" ] || [ -z "$sl" ]; then
+			if [ -z "$sl" ]; then log "import-failed/$id: Suchliste unbekannt - bitte von Hand nach import/ verschieben"
+			else log "import-failed/$id: nach $tries Wiederholungen aufgegeben - bleibt liegen"; fi
+			printf '%s\n%s\ngaveup\n' "$tries" "$sl" > "$meta"
+			continue
+		fi
+		ref=$(stat -c %Y "$meta" 2>/dev/null || stat -c %Z "$d")
+		[ $(( $(date +%s) - ref )) -ge $((wait * 60)) ] || continue
+		mv -- "$d" "$MUSIC/.import" || continue
+		printf '%s\n' "$sl" > "$SEARCH"
+		printf '%s\n' "$((tries + 1))" > "$MUSIC/.import.retry"
+		rm -f "$meta"
+		touch "$MUSIC/ipfs-urls.IMPORT-GO"
+		log "import-failed/$id wird erneut importiert (Versuch $((tries + 1)) von $max)"
+		break
+	done
+)
+
+import_run() (          # Runner: GO -> kombinieren -> b2i_move
+	GO="$MUSIC/ipfs-urls.IMPORT-GO"; RF="$MUSIC/ipfs-urls.IMPORT-RUNNING"
+	touch "$RF"; trap 'rm -f "$RF"' EXIT
+	rm -f "$GO"
+	cd "$MUSIC" || exit 1
+	find "$MUSIC/.import" -name '*.part' -delete 2>/dev/null
+	combine_av
+	if b2i_move; then
+		rm -rf "$MUSIC/.import"
+		rm -f "$MUSIC/.import.retry"
+	else
+		# bei Fehlschlag NICHT löschen, sondern aufheben; job_retry_failed versucht es später erneut
+		tries=$(head -n1 "$MUSIC/.import.retry" 2>/dev/null | tr -dc '0-9')
+		park_failed "$MUSIC/.import" "${tries:-0}"
+		rm -f "$MUSIC/.import.retry"
+		log "move fehlgeschlagen - übrige Daten in import-failed/ (bisherige Wiederholungen: ${tries:-0})"
+	fi
+	rm -f "$MUSIC/ipfs-urls-pic.png" "$MUSIC/ipfs-urls.txt" "$SEARCH"
+)
+
+#######################################################################
+# Dauerläufer (früher @reboot while [ 1 ] ...) - alle mit sleep
+#######################################################################
+loop_ipfs() {
+	while :; do
+		if cfg ipfs_online_at_startup 1; then "$IPFS" daemon; else "$IPFS" daemon --offline; fi >> "$LOGDIR/ipfs-daemon.log" 2>&1
+		sleep 10
+	done
+}
+
+loop_music() {
+	local l rc state="" prev out dev cmd t0 fails=0 wait wp stopped
+	mlog() { log "$*" >> "$LOGDIR/music.log"; }
+	mlog "loop_music gestartet"
+	while :; do
+		if ! cfg playRandomMusic 1; then state=off
+		elif ! command -v mpg123 >/dev/null 2>&1; then state=noplayer
+		else
+			l=$(find "$MUSIC/randomPlay/" -iname audio.m3u -size +0c 2>/dev/null | shuf -n1)
+			if [ -n "$l" ]; then state=play; else state=nolist; fi
+		fi
+		if [ "$state" != "$prev" ]; then      # Zustandswechsel loggen (kein Spam im Leerlauf)
+			case $state in
+				off)      mlog "Zufallsmusik aus (playRandomMusic nicht 1)" ;;
+				noplayer) mlog "FEHLER: mpg123 nicht installiert" ;;
+				nolist)   mlog "keine Playlist (audio.m3u fehlt oder ist leer) - warte" ;;
+			esac
+			prev=$state
+		fi
+		if [ "$state" = play ]; then
+			out=$(cfgv audioOutput); dev=$(cfgv audioDevice)
+			cmd=(mpg123)                                   # ohne -o: mpg123 wählt selbst (wie früher im Cron)
+			[[ $out =~ ^[A-Za-z0-9_]+$ ]] && cmd+=(-o "$out")
+			[[ $dev =~ ^[A-Za-z0-9_:.,=-]+$ ]] && cmd+=(-a "$dev")
+			cmd+=(--stereo --smooth)
+			cfg playerSudo 1 && cmd=(sudo -n "${cmd[@]}")
+			mlog "spiele: $l ($(wc -l < "$l") Zeilen)"
+			mlog "Player: ${cmd[*]}"
+			t0=$SECONDS
+			# Wächter: verschwindet audio.m3u (randomPlay), wird mpg123 sofort (alle 5 s geprüft) gestoppt
+			rm -f "$RUN/music.stopped"
+			(
+				while sleep 5; do
+					if [ -z "$(find "$MUSIC/randomPlay/" -iname audio.m3u -print -quit 2>/dev/null)" ]; then
+						echo "$(date '+%F %T') keine audio.m3u in randomPlay - stoppe mpg123" >> "$LOGDIR/music.log"
+						touch "$RUN/music.stopped"
+						if cfg playerSudo 1; then sudo -n pkill -x mpg123; else pkill -x mpg123; fi
+						break
+					fi
+				done
+			) &
+			wp=$!
+			"${cmd[@]}" -@ "$l" >> "$LOGDIR/music.log" 2>&1; rc=$?
+			kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+			stopped=0; [ -e "$RUN/music.stopped" ] && { stopped=1; rm -f "$RUN/music.stopped"; }     # gewollter Stopp = kein Fehlschlag
+			mlog "mpg123 beendet (rc=$rc, $((SECONDS - t0)) s)"
+			if [ "$stopped" -eq 0 ] && { [ "$rc" -ne 0 ] || [ $((SECONDS - t0)) -lt 3 ]; }; then
+				fails=$((fails + 1))
+				if tail -n 8 "$LOGDIR/music.log" | grep -qE 'cannot open device|no driver|failure loading driver'; then
+					mlog "Hinweis: Audiogerät nicht nutzbar. Diagnose: ripfsd.sh audio-test  (danach audioDevice/audioOutput in ripfs.conf setzen)"
+				fi
+				if ! cfg playerSudo 1 && ! id -nG | tr ' ' '\n' | grep -qx audio; then
+					mlog "Hinweis: Benutzer $(id -un) ist nicht in der Gruppe audio (sudo usermod -aG audio $(id -un)) oder playerSudo:1"
+				fi
+				wait=$((fails * 10)); [ "$wait" -gt 300 ] && wait=300     # Backoff statt Log-Flut
+				mlog "Fehlschlag Nr. $fails - warte $wait s"
+				sleep "$wait"
+			else
+				fails=0; sleep 1
+			fi
+			prev=""
+		else
+			sleep 60
+		fi
+	done
+}
+
+# Diagnose: welche Soundkarte/welches Gerät funktioniert? (als Benutzer des Daemons ausführen, ggf. mit sudo)
+audio_test() {
+	echo "== Benutzer: $(id -un), Gruppen: $(id -nG)"
+	echo "== Soundkarten (/proc/asound/cards)"; cat /proc/asound/cards 2>&1
+	echo "== aplay -l"; aplay -l 2>&1
+	echo "== /dev/snd"; ls -l /dev/snd 2>&1
+	echo "== belegt von"; fuser -v /dev/snd/* 2>&1 | head -n 8
+	echo "== mpg123-Module"; mpg123 --list-modules 2>&1
+	command -v pactl >/dev/null 2>&1 && { echo "== PulseAudio"; pactl info 2>&1 | head -n 3; }
+	local wav c d dev found=0
+	wav=$(find /usr/share/sounds/alsa -name 'Front_Center.wav' 2>/dev/null | head -n1)
+	if [ -z "$wav" ] || ! command -v aplay >/dev/null 2>&1; then echo "== Gerätetest nicht möglich (aplay/alsa-utils bzw. Testton fehlt)"; return 1; fi
+	echo "== Gerätetest (Testton \"Front Center\" je Gerät)"
+	while read -r c d; do
+		dev="plughw:$c,$d"
+		if timeout 10 aplay -q -D "$dev" "$wav" >/dev/null 2>&1; then
+			echo "OK     $dev   ->  in ripfs.conf:  audioDevice:$dev"; found=1
+		else echo "FEHLER $dev"; fi
+	done < <(aplay -l 2>/dev/null | sed -n 's/^card \([0-9]*\):.*device \([0-9]*\):.*/\1 \2/p')
+	[ "$found" -eq 1 ] || echo "Kein Gerät funktioniert: keine Soundkarte erkannt, Treiber fehlt oder Gerät belegt (siehe oben)."
+}
+
+mp4jpg_pass() {
+	local d="$MUSIC/mp4-to-jpg" file out
+	if ! recent "$d" 5 && [ -n "$(find "$d" -maxdepth 1 -type f -iname '*.mp4' -print -quit 2>/dev/null)" ]; then
+		find "$d" -maxdepth 1 -type f -mmin +5 -iname '*.mp4' -print0 | while IFS= read -r -d '' file; do
+			out="${file%.*}"; mkdir -p "$out"          # eigener Ordner je Video, nichts wird überschrieben
+			if ffmpeg -nostdin -i "$file" -vf fps=1/10 "$out/image_%05d.jpg"; then rm -f -- "$file"
+			else log "mp4-to-jpg fehlgeschlagen: $file"; fi
+		done
+	fi
+}
+loop_mp4jpg() { while :; do perm_job mp4jpg mp4jpg_pass; sleep 300; done; }
+
+loop_from_dir() {
+	while :; do
+		sleep 30
+		if [ -e "$F_YT" ] && [ -e "$F_SYNC" ] && [ ! -e "$SEARCH" ] && ! import_flag && [ ! -e "$MUSIC/.import" ] && automation_on \
+		&& [ -n "$(find "$MUSIC/import/" -mindepth 1 -type d -mmin +2 -print -quit 2>/dev/null)" ] \
+		&& [ -z "$(find "$MUSIC/import/" -mindepth 1 -type d -mmin -2 -print -quit 2>/dev/null)" ]; then
+			touch "$MUSIC/ipfs-urls.IMPORT-go"
+		fi
+	done
+}
+
+loop_stage1() { while :; do perm_job stage1 job_import_stage1 >> "$LOGDIR/import_stage1.log" 2>&1; sleep 5; done; }
+loop_import_run() { while :; do [ -e "$MUSIC/ipfs-urls.IMPORT-GO" ] && perm_job import_run import_run >> "$LOGDIR/import_run.log" 2>&1; sleep 5; done; }
+
+boot_pin_js() {       # wartet, bis der Daemon bereit ist
+	local js; js=$(js_cid) || return 0
+	for _ in $(seq 1 60); do
+		timeout 600 "$IPFS" pin add "$js" >/dev/null 2>&1 && return 0
+		sleep 30
+	done
+}
+
+#######################################################################
+# Start / Scheduler
+#######################################################################
+boot_init() {
+	local d
+	ensure_conf
+	printf '%s\n' "$RIPFSD_VERSION" > "$MUSIC/version.txt"          # laufende Version, nur zur Information
+	# Umbenennung notes.jpg -> toolipfs.png
+	[ -s "$MUSIC/notes.jpg" ] && [ ! -e "$MUSIC/toolipfs.png" ] && mv -n -- "$MUSIC/notes.jpg" "$MUSIC/toolipfs.png"
+	# Umbenennung 1min-slices -> 10s-slices: vorhandenen Ordner übernehmen
+	if [ -d "$MUSIC/1min-slices" ]; then
+		if [ -e "$MUSIC/10s-slices" ]; then
+			find "$MUSIC/1min-slices" -mindepth 1 -maxdepth 1 -exec mv -n {} "$MUSIC/10s-slices/" \; && rmdir "$MUSIC/1min-slices" 2>/dev/null
+		else
+			mv -n "$MUSIC/1min-slices" "$MUSIC/10s-slices"
+		fi
+	fi
+	# Umbenennung mp3-unerkannt -> mp3-unknown: vorhandenen Ordner übernehmen
+	if [ -d "$MUSIC/mp3-unerkannt" ]; then
+		if [ -e "$MUSIC/mp3-unknown" ]; then
+			find "$MUSIC/mp3-unerkannt" -mindepth 1 -maxdepth 1 -exec mv -n {} "$MUSIC/mp3-unknown/" \; && rmdir "$MUSIC/mp3-unerkannt" 2>/dev/null
+		else
+			mv -n "$MUSIC/mp3-unerkannt" "$MUSIC/mp3-unknown"
+		fi
+	fi
+	for d in mp4-to-monochrome mp4-to-jpg data2web concat-mp4 convert-2-mp3 convert-2-mp4 convert-2-3d convert-2-x265 \
+	         data friends-archive global-archive data-archive-offline CAM CDs DVDs mp3-in mp3-out mp3-unknown import export exported \
+	         snapshot snapshot-import randomPlay delete-from-ipfs 10s-slices clean-filenames files2dir import-failed data-backups trash logs \
+	         ipfs-urls.nosync; do
+		mkdir -p "$MUSIC/$d"
+	done
+	touch "$MUSIC/friends.txt" "$MUSIC/my.txt"
+	if [ "${RIPFSD_RESTART:-0}" != 1 ]; then      # nur beim echten Boot, nicht beim Update-Neustart
+	rm -rf "$MUSIC/friends-archive"; mkdir -p "$MUSIC/friends-archive"
+	if [ -n "$(find "$MUSIC/.import" -mindepth 1 -print -quit 2>/dev/null)" ]; then
+		park_failed "$MUSIC/.import" 0 && log "unvollständiger Import von vor dem Neustart nach import-failed/ gesichert"
+	else
+		rm -rf "$MUSIC/.import"
+	fi
+	rm -rf "$MUSIC/.DVDs"; rm -f "$MUSIC/.import.retry"
+	migrate_urls
+	rm -f "$MUSIC/ipfsAddress.txt" "$SEARCH" "$MUSIC/ipfs-urls.txt" "$MUSIC"/ipfs-urls.IMPORT-* "$MUSIC/ipfs-urls-pic.png" \
+	      "$MUSIC/ipfs-urls.EXPORT-RUNNING" "$MUSIC/DVD-IMPORT.RUNNING" "$MUSIC/CD-IMPORT.RUNNING" "$MUSIC/YT-DL-RUNNING" \
+	      "$MUSIC/MP3-CONVERTER-RUNNING" "$MUSIC/snapshot.RUNNING" "$MUSIC/snapshotImport.RUNNING"
+	touch "$F_SNAP"
+	find "$MUSIC/data/" -type f -iname '*.mp[34]' -delete 2>/dev/null
+	find "$MUSIC" -maxdepth 1 -type f -iname '*.mp[34]' -delete
+	find "$MUSIC" -mindepth 2 -empty -delete 2>/dev/null
+	find "$MUSIC/data/" -mmin +15 -empty -delete 2>/dev/null
+	fix_perms "$MUSIC"
+	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
+	fi
+	"$IPFS" init >/dev/null 2>&1
+	if cfg gatewayLAN 1; then "$IPFS" config Addresses.Gateway /ip4/0.0.0.0/tcp/8080 >/dev/null 2>&1
+	else "$IPFS" config Addresses.Gateway /ip4/127.0.0.1/tcp/8080 >/dev/null 2>&1; fi
+	[ "${RIPFSD_RESTART:-0}" = 1 ] && return 0
+	cfg cam_on_at_startup 1 && sudo -n motion
+	if cfg start_rips_at_startup 1; then rm -f "$F_START"; else rm -f "$F_STOP"; fi
+}
+
+# Job im Hintergrund starten; flock verhindert Überlappung, fd 200 (Daemon-Lock) wird nicht vererbt
+run() {
+	local n=$1; shift
+	( ( flock -n 9 || exit 0; perm_job "$n" "$@" ) 9>"$RUN/lock.$n" 200>&- >> "$LOGDIR/$n.log" 2>&1 & )
+}
+
+tick() {
+	local m h
+	ensure_conf
+	mkdir -p "$LOGDIR"
+	m=$(date +%-M); h=$(date +%-H)
+
+	# --- jede Minute ---
+	run chmod job_chmod;           run monochrome job_monochrome;   run fill_random job_fill_random
+	run kill_player job_kill_player
+	run motion_start job_motion_start; run motion_stop job_motion_stop; run motion_init job_motion_init
+	run smb job_smb;               run cam_import job_cam_import;   run slices job_slices
+	run friends_reset job_friends_reset; run create_all job_create_all
+	run convert_3d job_convert_3d; run convert_x265 job_convert_x265
+	run convert_mp3 job_convert_mp3; run convert_mp4 job_convert_mp4
+	run snapshot job_snapshot;     run dvd job_dvd;  run dvd_move job_dvd_move
+	run cd job_cd;                 run cd_move job_cd_move
+	run stop_button job_stop_button
+	run list_build job_list_build; run list_rotate job_list_rotate
+	run from_yt job_from_yt;       run yt_fetch job_yt_fetch
+	run nosync job_nosync;         run import_prepare job_import_prepare
+
+	# --- alle 5 Minuten ---
+	if [ $((m % 5)) -eq 0 ]; then
+		run space job_space;       run autofriends job_autofriends; run files2dir job_files2dir
+		run delete_ipfs job_delete_ipfs; run concat_mp4 job_concat_mp4
+		run snapshot_import job_snapshot_import; run export job_export
+	fi
+	# --- alle 15 Minuten ---
+	if [ $((m % 15)) -eq 0 ]; then
+		run retry_failed job_retry_failed
+		run duckdns job_duckdns;   run recognize job_recognize;     run mark_import job_mark_import
+		run clean_filenames job_clean_filenames; run friends job_friends
+		run move_exported job_move_exported; run import_shazam job_import_shazam
+		run links_data job_links_data
+	fi
+	# --- stündlich ---
+	if [ "$m" -eq 0 ]; then
+		run archive job_archive;   run push_list job_push_list;     run publish_id job_publish_id
+		run auto_snapshot job_auto_snapshot; run backup job_backup; run backup_prune job_backup_prune
+		run random_friends job_random_friends; run data2web job_data2web
+		run links_archive job_links_archive
+		run trash job_trash;       run logrotate job_logrotate
+		run update job_update;     run fetch_notes job_fetch_notes; run fetch_js job_fetch_js
+	fi
+	# --- täglich 00:00 ---
+	if [ "$m" -eq 0 ] && [ "$h" -eq 0 ]; then
+		run apt job_apt;           run daily_sync job_daily_sync
+	fi
+}
+
+PIDS=()
+stop() {
+	log "ripfsd: beende ..."
+	local p
+	for p in "${PIDS[@]}"; do kill -- "-$p" 2>/dev/null || kill "$p" 2>/dev/null; done
+	exit 0
+}
+
+main() {
+	mkdir -p "$RUN" && chmod 700 "$RUN"
+	mkdir -p "$LOGDIR"
+	exec 200>"$RUN/ripfsd.lock"
+	flock -n 200 || { echo "ripfsd läuft bereits" >&2; exit 1; }
+	set -m
+	trap stop TERM INT HUP
+	log "ripfsd $RIPFSD_VERSION startet (pid $$)"
+	boot_init
+
+	local f
+	for f in loop_ipfs loop_music loop_mp4jpg loop_from_dir loop_stage1 loop_import_run boot_pin_js; do
+		"$f" 200>&- &
+		PIDS+=($!)
+	done
+	[ -x "$MUSIC/data2web/ytdown/go.sh" ] || [ -f "$MUSIC/data2web/ytdown/go.sh" ] && \
+		( cd "$MUSIC/data2web/ytdown" && bash go.sh >> "$LOGDIR/ytdown.log" 2>&1 ) 200>&- &
+
+	( sleep 90; run update job_update; sleep 30; run fetch_notes job_fetch_notes; run fetch_js job_fetch_js ) 200>&- &       # erste Prüfungen kurz nach dem Start
+	local last=""
+	while :; do
+		if [ -e "$RUN/restart.pending" ] && restart_idle; then restart_self; fi
+		now=$(( $(date +%s) / 60 ))
+		if [ "$now" != "$last" ]; then last=$now; tick; fi
+		sleep 5
+	done
+}
+
+# nur ausführen, wenn direkt gestartet (nicht beim "source")
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
+
+mkdir -p "$RUN" 2>/dev/null && chmod 700 "$RUN" 2>/dev/null
+mkdir -p "$LOGDIR" 2>/dev/null
+case "${1:-daemon}" in
+	daemon)                             main ;;
+	symbolizer|mergemp4|web2ipfs)       cmd=$1; shift; "$cmd" "$@" ;;
+	monochrome)                         makeMonochromMP4 ;;
+	version)                            echo "$RIPFSD_VERSION" ;;
+	migrate-urls)                       migrate_urls ;;
+	cid)                                [ -f "${2:-}" ] && "$IPFS" add -Q --only-hash "$2" || { echo "Aufruf: ripfsd.sh cid <datei>" >&2; exit 1; } ;;
+	rebuild)                            b2i_rebuild ;;
+	move)                               b2i_move ;;
+	audio-test)                         audio_test ;;
+	update)                             job_update 1 ;;
+	job)                                shift; "$@" ;;
+	*) sed -n '2,27p' "$0"; exit 1 ;;
+esac
