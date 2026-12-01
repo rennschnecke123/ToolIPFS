@@ -38,7 +38,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.9.0
+RIPFSD_VERSION=1.9.1
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -120,6 +120,7 @@ start_rips_at_startup:0
 restartEngine:1
 
 # max usage of the disk in percent; above it unused ipfs data is cleaned up
+# (empty or 0: no cleanup)
 maxSpace:95
 
 # let the ipfs gateway listen on the LAN too (0:localhost only, 1:LAN)
@@ -1533,9 +1534,13 @@ job_apt() (           # täglich 00:00
 job_space() (         # */5 (3.sh): Pin-Bereinigung mit Sicherungen
 	KEEP="$RUN/keep.txt"
 	trap 'rm -f "$KEEP"' EXIT
+	# Config fehlt, maxSpace leer oder 0 = nichts tun (weder Bereinigung noch Neustart der Automatik)
+	[ -f "$CONF" ] || exit 0
 	value=$(cfgv maxSpace | tr -dc '0-9')
-	if [ -z "$value" ] || [ "$value" -lt 1 ] || [ "$value" -gt 100 ]; then
-		log "maxSpace in ripfs.conf fehlt/ungültig - Abbruch"; exit 1
+	[ -n "$value" ] && [ "$((10#$value))" -gt 0 ] || exit 0
+	value=$((10#$value))
+	if [ "$value" -gt 100 ]; then
+		log "maxSpace in ripfs.conf ist größer als 100 - Abbruch"; exit 1
 	fi
 	if automation_on; then
 		USED=$(used_pct)
