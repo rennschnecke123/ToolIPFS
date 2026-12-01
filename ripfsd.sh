@@ -32,12 +32,13 @@
 #                         0 = aus, 1 = stündlich, 24 = täglich (Standard)
 #   updateRepo:<owner/repo>  updateBranch:main  updateFile:ripfsd.sh
 #   Die laufende Version steht zur Information in ~/.ipfs/music/version.txt
-# Geheimnisse: DuckDNS-Token in ~/.config/duckdns.token (chmod 600)
+#   duckdnsToken:<token>  DuckDNS-Update alle 15 Minuten; Token und Domain müssen gesetzt sein, sonst
+#   duckdnsDomain:<name>  wird DuckDNS nicht genutzt (Standard). Domain ohne ".duckdns.org", mehrere mit Komma
 #              GitHub-Token (nur für private Repos) in ~/.config/ripfsd/github.token (chmod 600)
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.8.3
+RIPFSD_VERSION=1.8.7
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -128,6 +129,17 @@ worldWritable:1
 # CID of the javascript files pinned at startup and protected from the cleanup
 # (empty value: nothing is pinned)
 jsCid:QmQ5qc6HsXVf4YDnayvJZKGt5rLzMccrqiLvjrYyX6YXFK
+
+# ======================================================================
+# Dynamic DNS
+# ======================================================================
+
+# DuckDNS: the IP address of the domain below is updated every 15 minutes.
+# Token or domain empty: DuckDNS is not used.
+duckdnsToken:
+
+# DuckDNS domain without ".duckdns.org" (several domains: comma separated)
+duckdnsDomain:
 
 # ======================================================================
 # Import
@@ -1337,10 +1349,11 @@ job_fetch_notes() (    # stündlich + kurz nach dem Start: toolipfs.png sicherst
 )
 
 job_duckdns() (       # */15
-	tok=$(tr -dc 'A-Za-z0-9-' < "$HOME/.config/duckdns.token" 2>/dev/null)
-	[ -n "$tok" ] || { log "DuckDNS: kein Token in ~/.config/duckdns.token"; exit 0; }
-	printf 'url="https://www.duckdns.org/update?domains=m3u&token=%s&ip="\n' "$tok" \
-		| curl -fsS --noproxy duckdns.org -m 30 -o "$LOGDIR/duck-m3u.log" -K -
+	tok=$(cfgv duckdnsToken | tr -dc 'A-Za-z0-9-')
+	dom=$(cfgv duckdnsDomain | sed 's/\.duckdns\.org//g' | tr -dc 'A-Za-z0-9,-')
+	[ -n "$tok" ] && [ -n "$dom" ] || exit 0                 # Token oder Domain leer = DuckDNS nicht genutzt
+	printf 'url="https://www.duckdns.org/update?domains=%s&token=%s&ip="\n' "$dom" "$tok" \
+		| curl -fsS --noproxy duckdns.org -m 30 -o "$LOGDIR/duckdns.log" -K -
 )
 
 job_autofriends() (   # */5
