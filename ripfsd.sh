@@ -38,7 +38,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.8.7
+RIPFSD_VERSION=1.9.0
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -50,6 +50,7 @@ RUN="${TMPDIR:-/tmp}/ripfsd-$(id -u)"        # Locks, Marken, Temporäres - nur 
 LOGDIR="$MUSIC/logs"                          # alle *.log-Dateien
 JS_CID_DEFAULT=QmQ5qc6HsXVf4YDnayvJZKGt5rLzMccrqiLvjrYyX6YXFK
 NOTES_CID_DEFAULT=QmbLg6fcvzD4RR9tLgz6qSqac5JYrz1JT5ZC3DGgpKU3fQ
+ICON_CID_DEFAULT=QmfEWa21zSLYMRfSkF62ns8GBU1mnZjBz1oLqadYtREotL
 
 CID_RE='^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,})$'
 PEER_RE='^(12D3Koo[1-9A-HJ-NP-Za-km-z]{40,}|Qm[1-9A-HJ-NP-Za-km-z]{44})$'
@@ -86,6 +87,7 @@ conf_cid() {
 }
 js_cid()    { conf_cid jsCid "$JS_CID_DEFAULT"; }
 notes_cid() { conf_cid notesCid "$NOTES_CID_DEFAULT"; }
+icon_cid()  { conf_cid iconCid "$ICON_CID_DEFAULT"; }
 
 valid_cid()  { [[ ${1:-} =~ $CID_RE ]]; }
 valid_peer() { [[ ${1:-} =~ $PEER_RE ]]; }
@@ -214,6 +216,10 @@ showArchiveOnline:1
 # automatic snapshot (0:no; 1:auto; 2:auto + clean)
 autoSnapshot:0
 
+# CID of icon.png (favicon of the website). Fetched from ipfs when ~/.ipfs/music/icon.png
+# is missing, stored in ipfs when it is not there yet (empty value: no icon)
+iconCid:QmfEWa21zSLYMRfSkF62ns8GBU1mnZjBz1oLqadYtREotL
+
 # ======================================================================
 # Music player
 # ======================================================================
@@ -324,6 +330,7 @@ declare -A JOB_DIRS=(
 	[update]="$MUSIC/script-backups:$MUSIC/.update-last-check"
 	[fetch_notes]="$MUSIC/toolipfs.png"
 	[fetch_js]="$MUSIC/toolipfs.js"
+	[fetch_icon]="$MUSIC/icon.png"
 	[stage1]="$MUSIC/.import:$SEARCH"
 	[retry_failed]="$MUSIC/.import:$SEARCH:$MUSIC/import-failed"
 	[import_run]="$MUSIC"
@@ -975,7 +982,7 @@ b2i_rebuild() (
 # Zustand der Website (index.html für Audio/Video) aus data/.<md5> bauen und veröffentlichen.
 # Nutzt Variablen von b2i_move: work, md5, thisSearch, icon-Datei; cwd = $MUSIC.
 b2i_publish() {
-	local dd="data/.$md5" files='' link m3uMp3 m3uMp4 c3 c4 act iconIPFS ipns ipfsAddress archive js title hp real addr ic th
+	local fav="" favcid dd="data/.$md5" files='' link m3uMp3 m3uMp4 c3 c4 act iconIPFS ipns ipfsAddress archive js title hp real addr ic th
 	mkdir -p "$dd"
 	cp "$SEARCH" "$dd/"
 	touch "$dd/ipfs-urls.txt"
@@ -1025,6 +1032,10 @@ b2i_publish() {
 	[ "$act" -gt 0 ] || return 0
 
 	th=$(printf '%s' "$thisSearch" | html_esc)
+	# Favicon (icon.png in IPFS): gemerkte tatsächliche CID bevorzugen, sonst iconCid; leer = kein Icon
+	favcid=$(icon_cid) || favcid=""
+	if [ -n "$favcid" ] && valid_cid "$(cat "$MUSIC/.icon.cid" 2>/dev/null)"; then favcid=$(cat "$MUSIC/.icon.cid"); fi
+	[ -n "$favcid" ] && fav="<link rel=\"icon\" type=\"image/png\" href=\"../$favcid\">"
 	js=$(js_cid)
 	local jsx=""; [ -n "$js" ] && jsx="<script src=\"../$js/ipfs-urls.js\" defer=\"defer\"></script>"
 	local tile_style='text-decoration: none; color: rgba(231,233,234, 1.0);'
@@ -1042,6 +1053,7 @@ b2i_publish() {
 <title> Ripfs - $th </title>
 <meta property="og:title" content="Ripfs - $th" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+$fav
 <meta property="og:image" content="/ipfs/$iconIPFS/ipfs-urls-pic.png" />
 <style>
 .img { width: 180px; height: 120px; border:2px solid #fff; -moz-box-shadow: 10px 10px 5px #ccc; -webkit-box-shadow: 10px 10px 5px #ccc; box-shadow: 10px 10px 5px #ccc; -moz-border-radius:25px; -webkit-border-radius:25px; border-radius:25px; }
@@ -1323,29 +1335,43 @@ job_fetch_js() (       # stündlich + kurz nach dem Start: JavaScript lokal als 
 	[ "$new" = "$cid" ] || log "WARNUNG: CID der lokalen toolipfs.js ($new) weicht von jsCid ($cid) ab - jsCid in ripfs.conf anpassen"
 )
 
-job_fetch_notes() (    # stündlich + kurz nach dem Start: toolipfs.png sicherstellen (lokal + in IPFS)
-	f="$MUSIC/toolipfs.png"; stored="$MUSIC/.notes.cid"
-	[ -s "$MUSIC/notes.jpg" ] && [ ! -e "$f" ] && mv -n -- "$MUSIC/notes.jpg" "$f"      # alten Namen übernehmen
-	cid=$(notes_cid) || exit 0
+# Datei $1 lokal sicherstellen (CID $2): fehlt sie, aus IPFS holen und pinnen; ist sie da, aber nicht in IPFS
+# gespeichert, ohne Namen/Wrapper hinzufügen. $3 = Datei für die gemerkte tatsächliche CID, $4 = Name für Logs,
+# $5 = Schlüssel in ripfs.conf
+ensure_ipfs_file() {
+	local f=$1 cid=$2 stored=$3 name=$4 key=$5 tmp old new
+	pinned() { "$IPFS" pin ls -t recursive "$1" >/dev/null 2>&1; }
 	# 1) Datei fehlt lokal -> aus IPFS holen und pinnen
 	if [ ! -s "$f" ]; then
-		tmp="$MUSIC/.toolipfs.png.part"; rm -f "$tmp"
+		tmp="$(dirname "$f")/.$(basename "$f").part"; rm -f "$tmp"
 		if timeout 600 "$IPFS" get -o "$tmp" "$cid" >/dev/null 2>&1 && [ -s "$tmp" ]; then
-			mv -f "$tmp" "$f" && log "toolipfs.png aus IPFS geholt ($cid)"
+			mv -f "$tmp" "$f" && log "$name aus IPFS geholt ($cid)"
 			"$IPFS" pin add "$cid" >/dev/null 2>&1
 		else
-			rm -f "$tmp"; log "toolipfs.png: $cid nicht abrufbar (Daemon offline oder CID auf keinem Knoten vorhanden?)"; exit 1
+			rm -f "$tmp"; log "$name: $cid nicht abrufbar (Daemon offline oder CID auf keinem Knoten vorhanden?)"; return 1
 		fi
 	fi
 	# 2) Datei ist lokal da, aber (noch) nicht in IPFS gespeichert -> ohne Namen/Wrapper hinzufügen
-	pinned() { "$IPFS" pin ls -t recursive "$1" >/dev/null 2>&1; }
-	pinned "$cid" && exit 0
-	old=$(cat "$stored" 2>/dev/null); [ -n "$old" ] && pinned "$old" && exit 0
+	pinned "$cid" && return 0
+	old=$(cat "$stored" 2>/dev/null); [ -n "$old" ] && pinned "$old" && return 0
 	new=$("$IPFS" add -Q "$f" 2>/dev/null | tail -n1)          # ohne -w: nur der Dateiinhalt, kein Ordner/Dateiname
-	valid_cid "$new" || { log "toolipfs.png: ipfs add fehlgeschlagen (Daemon läuft nicht?)"; exit 1; }
+	valid_cid "$new" || { log "$name: ipfs add fehlgeschlagen (Daemon läuft nicht?)"; return 1; }
 	echo "$new" > "$stored"
-	log "toolipfs.png in IPFS gespeichert: $new"
-	[ "$new" = "$cid" ] || log "WARNUNG: CID der lokalen toolipfs.png ($new) weicht von notesCid ($cid) ab - notesCid in ripfs.conf anpassen"
+	log "$name in IPFS gespeichert: $new"
+	[ "$new" = "$cid" ] || log "WARNUNG: CID der lokalen $name ($new) weicht von $key ($cid) ab - $key in ripfs.conf anpassen"
+	return 0
+}
+
+job_fetch_notes() (    # stündlich + kurz nach dem Start: toolipfs.png sicherstellen (lokal + in IPFS)
+	f="$MUSIC/toolipfs.png"
+	[ -s "$MUSIC/notes.jpg" ] && [ ! -e "$f" ] && mv -n -- "$MUSIC/notes.jpg" "$f"      # alten Namen übernehmen
+	cid=$(notes_cid) || exit 0
+	ensure_ipfs_file "$f" "$cid" "$MUSIC/.notes.cid" toolipfs.png notesCid
+)
+
+job_fetch_icon() (     # stündlich + kurz nach dem Start: icon.png (Favicon) sicherstellen (lokal + in IPFS)
+	cid=$(icon_cid) || exit 0
+	ensure_ipfs_file "$MUSIC/icon.png" "$cid" "$MUSIC/.icon.cid" icon.png iconCid
 )
 
 job_duckdns() (       # */15
@@ -1528,7 +1554,7 @@ job_space() (         # */5 (3.sh): Pin-Bereinigung mit Sicherungen
 			find "$MUSIC/" -name index.html -exec cat {} \; >> "$KEEP"
 			[ -s "$KEEP" ] || { log "keep.txt leer - nichts wird gelöscht"; exit 1; }
 			excl=(-e "$JS_CID_DEFAULT" -e QmTCb9Xag5JZNH869f8YKnGTWjRu1a8rNhXw5ti5XREo5i)
-			for x in "$(js_cid)" "$(notes_cid)" "$(cat "$MUSIC/.notes.cid" 2>/dev/null)" "$(cat "$MUSIC/.toolipfs.js.cid" 2>/dev/null)"; do [ -n "$x" ] && excl+=(-e "$x"); done
+			for x in "$(js_cid)" "$(notes_cid)" "$(cat "$MUSIC/.notes.cid" 2>/dev/null)" "$(cat "$MUSIC/.toolipfs.js.cid" 2>/dev/null)" "$(icon_cid)" "$(cat "$MUSIC/.icon.cid" 2>/dev/null)"; do [ -n "$x" ] && excl+=(-e "$x"); done
 			printf '%s\n' "$pins" | grep -v -F "${excl[@]}" \
 			| while IFS= read -r id; do
 				[ -n "$id" ] || continue
@@ -2354,7 +2380,7 @@ tick() {
 		run random_friends job_random_friends; run data2web job_data2web
 		run links_archive job_links_archive
 		run trash job_trash;       run logrotate job_logrotate
-		run update job_update;     run fetch_notes job_fetch_notes; run fetch_js job_fetch_js
+		run update job_update;     run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon
 	fi
 	# --- täglich 00:00 ---
 	if [ "$m" -eq 0 ] && [ "$h" -eq 0 ]; then
@@ -2388,7 +2414,7 @@ main() {
 	[ -x "$MUSIC/data2web/ytdown/go.sh" ] || [ -f "$MUSIC/data2web/ytdown/go.sh" ] && \
 		( cd "$MUSIC/data2web/ytdown" && bash go.sh >> "$LOGDIR/ytdown.log" 2>&1 ) 200>&- &
 
-	( sleep 90; run update job_update; sleep 30; run fetch_notes job_fetch_notes; run fetch_js job_fetch_js ) 200>&- &       # erste Prüfungen kurz nach dem Start
+	( sleep 90; run update job_update; sleep 30; run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon ) 200>&- &       # erste Prüfungen kurz nach dem Start
 	local last=""
 	while :; do
 		if [ -e "$RUN/restart.pending" ] && restart_idle; then restart_self; fi
