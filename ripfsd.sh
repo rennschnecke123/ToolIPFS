@@ -26,6 +26,7 @@
 #   gatewayLAN:1          Gateway auf 0.0.0.0 statt 127.0.0.1 (Standard: nur lokal)
 #   worldWritable:1       chmod 777 statt ug+rwX,o+rX (Standard: kein 777)
 #   maxFriendBytes:<n>    Größenlimit je Freund beim Sync (Standard 5 GiB)
+#   fetchListHiddenDirs:0 YouTube-Liste: nur sichtbare symbolische Ordner in data/ (0, Standard) oder auch reale/versteckte (1)
 #   importRetries:3       Wiederholungen für fehlgeschlagene Importe (import-failed/), 0 = keine
 #   importRetryMinutes:60 Wartezeit vor jeder Wiederholung
 #   updateInterval:<h>    Version mit GitHub vergleichen und bei neuerer Version aktualisieren:
@@ -38,7 +39,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.9.4
+RIPFSD_VERSION=1.9.5
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -176,6 +177,10 @@ createMp3Sampler:0
 # CID of toolipfs.png (cover of the sampler); fetched from ipfs when
 # ~/.ipfs/music/toolipfs.png is missing (empty value: never fetch)
 notesCid:QmbLg6fcvzD4RR9tLgz6qSqac5JYrz1JT5ZC3DGgpKU3fQ
+
+# list of searches to fetch from YouTube, built from the search lists in ~/.ipfs/music/data:
+# 0: only the visible symbolic folders (default), 1: also the real, hidden folders (.<md5>)
+fetchListHiddenDirs:0
 
 # failed imports (folder import-failed): number of automatic retries (0: never retry)
 importRetries:3
@@ -1949,7 +1954,14 @@ job_list_build() (    # jede Minute
 	[ ! -s "$LIST" ] && automation_on && [ ! -e "$F_ROT_LIST" ] || exit 0
 	touch "$LIST"
 	[ -n "$(ls -A "$MUSIC/data" 2>/dev/null)" ] || exit 0
-	find "$MUSIC/data" -mindepth 2 -name ipfs-urls-import-searchlist.txt -exec cat {} + 2>/dev/null | sort -u >> "$LIST"
+	{
+		# Standard: Suchbegriffe aus den sichtbaren symbolischen Ordnern (der Link wird verfolgt)
+		find "$MUSIC/data" -mindepth 1 -maxdepth 1 -type l -not -name '.*' -print0 \
+			| while IFS= read -r -d '' l; do awk 'NF' "$l/ipfs-urls-import-searchlist.txt" 2>/dev/null; done
+		# Optional (fetchListHiddenDirs:1): zusätzlich die realen, auch versteckten Ordner (.<md5>) - wie früher
+		cfg fetchListHiddenDirs 1 \
+			&& find "$MUSIC/data" -mindepth 2 -name ipfs-urls-import-searchlist.txt -exec awk 'NF' {} + 2>/dev/null
+	} | sort -u >> "$LIST"
 	touch "$F_ROT_DATA"
 )
 job_list_rotate() (   # jede Minute
