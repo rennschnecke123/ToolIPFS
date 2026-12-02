@@ -39,7 +39,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.9.5
+RIPFSD_VERSION=1.9.6
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -187,6 +187,23 @@ importRetries:3
 
 # minutes to wait before each retry
 importRetryMinutes:60
+
+# ======================================================================
+# YouTube download (gentle: search via ytsearch, pauses between requests and videos)
+# ======================================================================
+
+# number of search hits (= max. downloads) per search term
+ytHits:10
+
+# pause between requests in seconds
+ytSleepRequests:30
+
+# pause between two videos in seconds: random between ytSleepInterval and ytMaxSleepInterval
+ytSleepInterval:90
+ytMaxSleepInterval:180
+
+# yt-dlp player client (android, tv, web, ...); if YouTube blocks with "not a bot", try another one
+ytPlayerClient:android
 
 # ======================================================================
 # Friends and sharing
@@ -1988,11 +2005,26 @@ job_yt_fetch() (      # jede Minute (7.sh)
 	sed -i 's/ /+/g' "$SEARCH"
 	cd "$MUSIC/.import" || exit 1
 	trap 'rm -f "$YF"' EXIT
+	# sanfter Download (wie yt5.sh): Suche per ytsearch, Pausen zwischen Anfragen und Videos, anderer Player-Client
+	hits=$(cfgv ytHits | tr -dc '0-9');             hits=$((10#${hits:-10}));  [ "$hits" -ge 1 ] || hits=10
+	sreq=$(cfgv ytSleepRequests | tr -dc '0-9');    sreq=$((10#${sreq:-30}))
+	smin=$(cfgv ytSleepInterval | tr -dc '0-9');    smin=$((10#${smin:-90}))
+	smax=$(cfgv ytMaxSleepInterval | tr -dc '0-9'); smax=$((10#${smax:-180})); [ "$smax" -ge "$smin" ] || smax=$smin
+	client=$(cfgv ytPlayerClient | tr -dc 'A-Za-z0-9_,'); client=${client:-android}
 	while IFS= read -r search; do
 		[ -n "$search" ] || continue
+		automation_on || { log "Automatik aus - YouTube-Download abgebrochen"; break; }
+		term=${search//+/ }
 		touch "$YF"
-		yt-dlp --merge-output-format mp4 --recode-video mp4 -S "ext" --max-downloads 5 --audio-quality 0 --age-limit 0 \
-			--download-archive "$MUSIC/doneFile.log" "https://www.youtube.com/results?search_query=$(urlenc "$search")"
+		yt-dlp "ytsearch${hits}:${term}" \
+			-f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" \
+			--merge-output-format mp4 --recode-video mp4 --no-playlist --age-limit 0 \
+			--download-archive "$MUSIC/doneFile.log" --ignore-errors \
+			--extractor-args "youtube:player_client=$client" \
+			--max-downloads "$hits" --sleep-requests "$sreq" --sleep-interval "$smin" --max-sleep-interval "$smax" \
+			--retries 5
+		rc=$?
+		[ "$rc" -eq 0 ] || [ "$rc" -eq 101 ] || log "yt-dlp: Probleme bei '$term' (rc=$rc)"      # 101 = Höchstzahl erreicht (normal)
 		find "$MUSIC/.import/" -type f -regextype posix-extended -iregex '.*\.f[0-9]+(-[A-Za-z0-9]+)?\.[A-Za-z0-9]+' -delete
 		rm -f "$YF"
 	done < "$SEARCH"
@@ -2434,8 +2466,6 @@ main() {
 		"$f" 200>&- &
 		PIDS+=($!)
 	done
-	[ -x "$MUSIC/data2web/ytdown/go.sh" ] || [ -f "$MUSIC/data2web/ytdown/go.sh" ] && \
-		( cd "$MUSIC/data2web/ytdown" && bash go.sh >> "$LOGDIR/ytdown.log" 2>&1 ) 200>&- &
 
 	( sleep 90; run update job_update; sleep 30; run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon ) 200>&- &       # erste Prüfungen kurz nach dem Start
 	local last=""
