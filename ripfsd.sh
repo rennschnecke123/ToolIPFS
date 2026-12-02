@@ -18,6 +18,7 @@
 #   ripfsd.sh cid <datei>          IPFS-CID einer Datei ermitteln (ipfs add --only-hash)
 #   ripfsd.sh migrate-urls         vorhandene ipfs-urls.txt auf "<cid>;<pfad>" kürzen (läuft auch beim Booten)
 #   ripfsd.sh version              lokale Version anzeigen
+#   ripfsd.sh audio-autoconf       funktionierende Audio-Einstellungen suchen und in ripfs.conf eintragen
 #   ripfsd.sh audio-test           Soundkarte/Geräte für mpg123 testen (Diagnose)
 #   ripfsd.sh update               sofort mit GitHub vergleichen (ignoriert updateInterval)
 #
@@ -39,7 +40,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.9.6
+RIPFSD_VERSION=1.10.0
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -259,7 +260,7 @@ audioOutput:
 
 # audio device of mpg123, e.g. plughw:1,0 (empty: system default);
 # find a working one with: ripfsd.sh audio-test
-audioDevice:plughw:1,0
+audioDevice:
 
 # run mpg123 with sudo (0:no, 1:yes)
 playerSudo:1
@@ -287,6 +288,8 @@ RIPFS_CONF_EOF
 		fix_perms "$CONF"
 		rm -f "$F_STOP"                       # Config fehlte komplett: Automatik stoppen
 		log "ripfs.conf fehlte - Default angelegt, Automatik gestoppt: $CONF"
+		mkdir -p "$LOGDIR"
+		( audio_autoconf_apply >> "$LOGDIR/audio_autoconf.log" 2>&1 & ) 200>&-     # funktionierende Audio-Einstellungen suchen
 	}
 }
 
@@ -2272,6 +2275,46 @@ loop_music() {
 }
 
 # Diagnose: welche Soundkarte/welches Gerät funktioniert? (als Benutzer des Daemons ausführen, ggf. mit sudo)
+# Funktionierende Audio-Einstellungen suchen. Getestet wird mit dem echten Player-Kommando und einer
+# stillen MP3-Datei (nichts zu hören). Ausgabe: "<audioOutput>|<audioDevice>"; "|" = Standard funktioniert.
+# Rückgabe: 0 gefunden, 1 nichts funktioniert, 2 Test nicht möglich (mpg123/ffmpeg fehlt, Player läuft)
+audio_find() {
+	local pcm="${ASOUND_PCM:-/proc/asound/pcm}" tmp c d name dev pre=() hd=() sd=()
+	command -v mpg123 >/dev/null 2>&1 || { echo "mpg123 fehlt" >&2; return 2; }
+	command -v ffmpeg >/dev/null 2>&1 || { echo "ffmpeg fehlt (für die stille Testdatei)" >&2; return 2; }
+	pgrep -x mpg123 >/dev/null && { echo "mpg123 läuft bereits - Test würde stören" >&2; return 2; }
+	tmp=$(mktemp -d) || return 2
+	ffmpeg -nostdin -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 1 -q:a 9 "$tmp/s.mp3" || { rm -rf "$tmp"; return 2; }
+	cfg playerSudo 1 && pre=(sudo -n)
+	atry() { timeout 20 "${pre[@]}" mpg123 -q "$@" "$tmp/s.mp3" >/dev/null 2>&1; }
+	if atry; then rm -rf "$tmp"; echo "|"; return 0; fi                      # Standard (leere Einstellungen) geht
+	# ALSA-Geräte aus /proc/asound/pcm ("CC-DD: Name : ... : playback N : ..."); HDMI/DisplayPort zuletzt
+	while IFS= read -r line; do
+		[[ $line =~ ^([0-9]+)-([0-9]+):[[:space:]]*(.*)$ ]] || continue
+		[[ $line == *playback* ]] || continue
+		c=$((10#${BASH_REMATCH[1]})); d=$((10#${BASH_REMATCH[2]})); name=${BASH_REMATCH[3]}
+		if [[ ${name,,} =~ hdmi|displayport ]]; then hd+=("plughw:$c,$d"); else sd+=("plughw:$c,$d"); fi
+	done < "$pcm" 2>/dev/null
+	for dev in "${sd[@]}" "${hd[@]}"; do
+		if atry -o alsa -a "$dev"; then rm -rf "$tmp"; echo "alsa|$dev"; return 0; fi
+	done
+	rm -rf "$tmp"; return 1
+}
+
+# Ergebnis von audio_find in die ripfs.conf eintragen (nur audioOutput/audioDevice)
+audio_autoconf_apply() {
+	local r rc out dev
+	r=$(audio_find); rc=$?
+	case $rc in
+		0) out=${r%%|*}; dev=${r#*|}
+		   if [ -z "$out" ] && [ -z "$dev" ]; then log "Audio: Standardgerät funktioniert - audioOutput/audioDevice bleiben leer"; return 0; fi
+		   sed -i "s|^audioOutput:.*|audioOutput:$out|; s|^audioDevice:.*|audioDevice:$dev|" "$CONF" \
+			&& log "Audio: funktionierende Einstellung gefunden und eingetragen: audioOutput:$out audioDevice:$dev" ;;
+		1) log "Audio: kein funktionierendes Gerät gefunden - ripfs.conf bleibt unverändert (Diagnose: ripfsd.sh audio-test)" ;;
+		*) log "Audio: Test nicht möglich - ripfs.conf bleibt unverändert" ;;
+	esac
+}
+
 audio_test() {
 	echo "== Benutzer: $(id -un), Gruppen: $(id -nG)"
 	echo "== Soundkarten (/proc/asound/cards)"; cat /proc/asound/cards 2>&1
@@ -2492,6 +2535,7 @@ case "${1:-daemon}" in
 	rebuild)                            b2i_rebuild ;;
 	move)                               b2i_move ;;
 	audio-test)                         audio_test ;;
+	audio-autoconf)                     audio_autoconf_apply ;;
 	update)                             job_update 1 ;;
 	job)                                shift; "$@" ;;
 	*) sed -n '2,27p' "$0"; exit 1 ;;
