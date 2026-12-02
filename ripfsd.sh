@@ -38,7 +38,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.9.1
+RIPFSD_VERSION=1.9.4
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -50,7 +50,7 @@ RUN="${TMPDIR:-/tmp}/ripfsd-$(id -u)"        # Locks, Marken, Temporäres - nur 
 LOGDIR="$MUSIC/logs"                          # alle *.log-Dateien
 JS_CID_DEFAULT=QmQ5qc6HsXVf4YDnayvJZKGt5rLzMccrqiLvjrYyX6YXFK
 NOTES_CID_DEFAULT=QmbLg6fcvzD4RR9tLgz6qSqac5JYrz1JT5ZC3DGgpKU3fQ
-ICON_CID_DEFAULT=QmfEWa21zSLYMRfSkF62ns8GBU1mnZjBz1oLqadYtREotL
+ICON_CID_DEFAULT=QmSjJjEgjXUXGWWPWy19MQHapATexnHGVhS95SqcqS9HKH
 
 CID_RE='^(Qm[1-9A-HJ-NP-Za-km-z]{44}|b[a-z2-7]{50,})$'
 PEER_RE='^(12D3Koo[1-9A-HJ-NP-Za-km-z]{40,}|Qm[1-9A-HJ-NP-Za-km-z]{44})$'
@@ -119,8 +119,9 @@ start_rips_at_startup:0
 # start the automation again when enough disk space is free (usage <= maxSpace) (0:no, 1:yes)
 restartEngine:1
 
-# max usage of the disk in percent; above it unused ipfs data is cleaned up
-# (empty or 0: no cleanup)
+# max usage of the disk in percent (1-100); above it the automation is stopped and
+# unused ipfs data is cleaned up. Empty or 0 (or a missing config): the automation is
+# stopped, nothing else happens.
 maxSpace:95
 
 # let the ipfs gateway listen on the LAN too (0:localhost only, 1:LAN)
@@ -219,7 +220,7 @@ autoSnapshot:0
 
 # CID of icon.png (favicon of the website). Fetched from ipfs when ~/.ipfs/music/icon.png
 # is missing, stored in ipfs when it is not there yet (empty value: no icon)
-iconCid:QmfEWa21zSLYMRfSkF62ns8GBU1mnZjBz1oLqadYtREotL
+iconCid:QmSjJjEgjXUXGWWPWy19MQHapATexnHGVhS95SqcqS9HKH
 
 # ======================================================================
 # Music player
@@ -260,7 +261,11 @@ updateFile:ripfsd.sh
 # Private repository: store a GitHub token in ~/.config/ripfsd/github.token (chmod 600).
 # Remember to raise RIPFSD_VERSION in the script with every change you push.
 RIPFS_CONF_EOF
-	mv -n -- "$CONF.tmp" "$CONF" && { fix_perms "$CONF"; log "ripfs.conf fehlte - Default angelegt: $CONF"; }
+	mv -n -- "$CONF.tmp" "$CONF" && {
+		fix_perms "$CONF"
+		rm -f "$F_STOP"                       # Config fehlte komplett: Automatik stoppen
+		log "ripfs.conf fehlte - Default angelegt, Automatik gestoppt: $CONF"
+	}
 }
 
 fix_perms() {
@@ -1534,10 +1539,11 @@ job_apt() (           # täglich 00:00
 job_space() (         # */5 (3.sh): Pin-Bereinigung mit Sicherungen
 	KEEP="$RUN/keep.txt"
 	trap 'rm -f "$KEEP"' EXIT
-	# Config fehlt, maxSpace leer oder 0 = nichts tun (weder Bereinigung noch Neustart der Automatik)
-	[ -f "$CONF" ] || exit 0
+	# Config fehlt, maxSpace leer oder 0: Automatik stoppen (STOP-Datei löschen), sonst nichts tun
 	value=$(cfgv maxSpace | tr -dc '0-9')
-	[ -n "$value" ] && [ "$((10#$value))" -gt 0 ] || exit 0
+	if [ ! -f "$CONF" ] || [ -z "$value" ] || [ "$((10#$value))" -eq 0 ]; then
+		rm -f "$F_STOP"; exit 0
+	fi
 	value=$((10#$value))
 	if [ "$value" -gt 100 ]; then
 		log "maxSpace in ripfs.conf ist größer als 100 - Abbruch"; exit 1
