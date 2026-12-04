@@ -18,6 +18,7 @@
 #   ripfsd.sh cid <datei>          IPFS-CID einer Datei ermitteln (ipfs add --only-hash)
 #   ripfsd.sh migrate-urls         vorhandene ipfs-urls.txt auf "<cid>;<pfad>" kürzen (läuft auch beim Booten)
 #   ripfsd.sh version              lokale Version anzeigen
+#   ripfsd.sh volume [0-100|+N|-N]  Lautstärke setzen/ändern/anzeigen (Mixer sofort, sonst digital ab nächstem Titel)
 #   ripfsd.sh audio-autoconf       funktionierende Audio-Einstellungen suchen und in ripfs.conf eintragen
 #   ripfsd.sh audio-test           Soundkarte/Geräte für mpg123 testen (Diagnose)
 #   ripfsd.sh update               sofort mit GitHub vergleichen (ignoriert updateInterval)
@@ -40,7 +41,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.10.0
+RIPFSD_VERSION=1.11.0
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -264,6 +265,20 @@ audioDevice:
 
 # run mpg123 with sudo (0:no, 1:yes)
 playerSudo:1
+
+# digital volume of mpg123 in percent, applies from the next song
+# (empty: unchanged = 100 %, 0: mute). Change it with: ripfsd.sh volume 60
+audioVolume:
+
+# ALSA mixer control that is set before every song, e.g. Master or PCM (empty: the mixer is not touched).
+# Needs alsa-utils (amixer). If set, "ripfsd.sh volume" changes this mixer instead (takes effect at once).
+mixerControl:
+
+# volume of that mixer control in percent (1-100)
+mixerVolume:
+
+# sound card number for the mixer (empty: default card)
+mixerCard:
 
 # ======================================================================
 # Updates (GitHub)
@@ -2208,7 +2223,7 @@ loop_ipfs() {
 }
 
 loop_music() {
-	local l rc state="" prev out dev cmd t0 fails=0 wait wp stopped
+	local l rc state="" prev out dev cmd t0 fails=0 wait wp stopped vol
 	mlog() { log "$*" >> "$LOGDIR/music.log"; }
 	mlog "loop_music gestartet"
 	while :; do
@@ -2231,8 +2246,12 @@ loop_music() {
 			cmd=(mpg123)                                   # ohne -o: mpg123 wählt selbst (wie früher im Cron)
 			[[ $out =~ ^[A-Za-z0-9_]+$ ]] && cmd+=(-o "$out")
 			[[ $dev =~ ^[A-Za-z0-9_:.,=-]+$ ]] && cmd+=(-a "$dev")
+			# A) digitale Lautstärke: audioVolume in Prozent -> Skalierungsfaktor (100 % = 32768); leer = unverändert
+			vol=$(cfgv audioVolume | tr -dc '0-9')
+			if [ -n "$vol" ]; then vol=$((10#$vol)); [ "$vol" -gt 100 ] && vol=100; cmd+=(-f $((vol * 32768 / 100))); fi
 			cmd+=(--stereo --smooth)
 			cfg playerSudo 1 && cmd=(sudo -n "${cmd[@]}")
+			mixer_apply          # C) ALSA-Mixer setzen (nur wenn mixerControl und mixerVolume gesetzt sind)
 			mlog "spiele: $l ($(wc -l < "$l") Zeilen)"
 			mlog "Player: ${cmd[*]}"
 			t0=$SECONDS
@@ -2275,6 +2294,49 @@ loop_music() {
 }
 
 # Diagnose: welche Soundkarte/welches Gerät funktioniert? (als Benutzer des Daemons ausführen, ggf. mit sudo)
+# ALSA-Mixer auf mixerVolume setzen (mixerControl, mixerVolume, optional mixerCard). Rückgabe: 0 gesetzt, 1 nicht konfiguriert
+mixer_apply() {
+	local ctl vol card pre=() a=()
+	ctl=$(cfgv mixerControl | tr -dc 'A-Za-z0-9_.:+-'); vol=$(cfgv mixerVolume | tr -dc '0-9'); card=$(cfgv mixerCard | tr -dc '0-9')
+	[ -n "$ctl" ] && [ -n "$vol" ] || return 1
+	vol=$((10#$vol)); [ "$vol" -gt 100 ] && vol=100
+	command -v amixer >/dev/null 2>&1 || { log "Mixer: amixer nicht installiert (Paket alsa-utils)"; return 2; }
+	cfg playerSudo 1 && pre=(sudo -n)
+	[ -n "$card" ] && a=(-c "$card")
+	"${pre[@]}" amixer "${a[@]}" -q sset "$ctl" "${vol}%" >/dev/null 2>&1 || { log "Mixer: amixer sset $ctl ${vol}% fehlgeschlagen"; return 3; }
+}
+
+# Schlüssel in der ripfs.conf setzen (ersetzen oder anhängen)
+set_conf() {   # $1 = Schlüssel, $2 = Wert
+	[[ $1 =~ ^[A-Za-z0-9_]+$ ]] || return 1
+	if grep -qE "^[[:space:]]*$1[[:space:]]*:" "$CONF" 2>/dev/null; then sed -i "s|^[[:space:]]*$1[[:space:]]*:.*|$1:$2|" "$CONF"
+	else printf '%s:%s\n' "$1" "$2" >> "$CONF"; fi
+}
+
+# ripfsd.sh volume [N | +N | -N | show]  - Lautstärke in Prozent setzen/ändern/anzeigen.
+# Mit mixerControl: ALSA-Mixer (wirkt sofort); sonst audioVolume (digital, wirkt ab dem nächsten Titel).
+volume_cmd() (
+	arg=${1:-show}
+	[ -f "$CONF" ] || { echo "ripfs.conf fehlt: $CONF" >&2; exit 1; }
+	mc=$(cfgv mixerControl | tr -dc 'A-Za-z0-9_.:+-')
+	if [ -n "$mc" ]; then key=mixerVolume; what="ALSA-Mixer $mc"; when="sofort"
+	else key=audioVolume; what="digital (mpg123)"; when="ab dem nächsten Titel"; fi
+	cur=$(cfgv "$key" | tr -dc '0-9'); cur=$((10#${cur:-100}))
+	if [ "$arg" = show ]; then echo "Lautstärke ($what): ${cur:-100} %   [$key in ripfs.conf]"; exit 0; fi
+	[[ $arg =~ ^[+-]?[0-9]+$ ]] || { echo "Aufruf: ripfsd.sh volume [0-100 | +N | -N | show]" >&2; exit 1; }
+	case $arg in
+		+*) new=$((cur + 10#${arg#+})) ;;
+		-*) new=$((cur - 10#${arg#-})) ;;
+		*)  new=$((10#$arg)) ;;
+	esac
+	[ "$new" -lt 0 ] && new=0; [ "$new" -gt 100 ] && new=100
+	set_conf "$key" "$new" || exit 1
+	if [ -n "$mc" ] && ! mixer_apply; then
+		echo "Lautstärke ($what) = $new % gespeichert, aber der Mixer konnte nicht gesetzt werden (siehe Log)" >&2; exit 1
+	fi
+	echo "Lautstärke ($what) = $new %   wirkt $when"
+)
+
 # Funktionierende Audio-Einstellungen suchen. Getestet wird mit dem echten Player-Kommando und einer
 # stillen MP3-Datei (nichts zu hören). Ausgabe: "<audioOutput>|<audioDevice>"; "|" = Standard funktioniert.
 # Rückgabe: 0 gefunden, 1 nichts funktioniert, 2 Test nicht möglich (mpg123/ffmpeg fehlt, Player läuft)
@@ -2536,6 +2598,7 @@ case "${1:-daemon}" in
 	move)                               b2i_move ;;
 	audio-test)                         audio_test ;;
 	audio-autoconf)                     audio_autoconf_apply ;;
+	volume)                             shift; volume_cmd "$@" ;;
 	update)                             job_update 1 ;;
 	job)                                shift; "$@" ;;
 	*) sed -n '2,27p' "$0"; exit 1 ;;
