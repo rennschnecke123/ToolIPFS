@@ -41,7 +41,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.11.0
+RIPFSD_VERSION=1.11.1
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -1960,8 +1960,22 @@ job_export() (        # */5: eine Runde, keine Endlosschleife mehr
 		cd "$e/$name" || continue
 		b2i_rebuild
 		flatten_into "$e/$name" "$e/$name"
+		# *.txt und *.m3u (z. B. ipfs-urls.txt, Playlisten) werden nicht nach exported übernommen. Sie kommen nach
+		# trash/ (dort nach ca. 2 h gelöscht), damit der Ordner nicht erneut verarbeitet und neu geladen wird.
+		ign="$MUSIC/trash/export-$name-$(date +%s)"
+		if [ -n "$(find "$e/$name" -maxdepth 1 -type f \( -iname '*.txt' -o -iname '*.m3u' \) -print -quit)" ]; then
+			mkdir -p "$ign" \
+			&& find "$e/$name" -maxdepth 1 -type f \( -iname '*.txt' -o -iname '*.m3u' \) -exec mv -n -t "$ign" {} + \
+			&& find "$ign" -type f -exec touch {} +                 # Frist von 2 h beginnt jetzt
+		fi
 		find "$e" -mindepth 1 -empty -delete
-		mv -n -- "$e/$name" "$MUSIC/exported/" && fix_perms "$MUSIC/exported"
+		# übrige Dateien nach exported/<name>/ (ohne Überschreiben)
+		if [ -n "$(find "$e/$name" -maxdepth 1 -type f -print -quit 2>/dev/null)" ]; then
+			mkdir -p "$MUSIC/exported/$name" \
+			&& find "$e/$name" -maxdepth 1 -type f -exec mv -n -t "$MUSIC/exported/$name" {} + \
+			&& rmdir "$e/$name" 2>/dev/null
+			fix_perms "$MUSIC/exported"
+		fi
 	done
 )
 
