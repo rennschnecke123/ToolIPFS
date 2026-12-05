@@ -42,7 +42,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.0
+RIPFSD_VERSION=1.12.1
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -243,7 +243,8 @@ showArchiveOnline:1
 # automatic snapshot (0:no; 1:auto; 2:auto + clean)
 autoSnapshot:0
 
-# one-time mirror of a website into ipfs (http/https URL). It runs when this value is not empty,
+# one-time mirror of a website into ipfs (http/https URL; without protocol https, then http is tried).
+# The exact address is the entry point of the IPNS name. It runs when this value is not empty,
 # the automation is stopped (file ipfs-urls.delete-this-file-2-START-AUTOMATION exists) and
 # restartEngine is 0 or empty. The page is downloaded, the IPNS name of this node is set to its CID
 # and this value is cleared again.
@@ -1534,6 +1535,17 @@ job_files2dir() (     # */5
 	done
 )
 
+# URL-Pfad für relative Links kodieren (alles außer A-Za-z0-9._~/- wird %XX, byteweise)
+path_enc() {
+	local LC_ALL=C s=$1 i c out=
+	for ((i=0; i<${#s}; i++)); do
+		c=${s:i:1}
+		case $c in [A-Za-z0-9._~/-]) out+=$c ;; *) out+=$(printf '%%%02X' "'$c") ;; esac
+	done
+	printf '%s' "$out"
+}
+pdec() { printf '%b' "${1//%/\\x}"; }          # %XX -> Zeichen
+
 job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) -> IPNS dieses Knotens auf die ermittelte CID
 	url=$(cfgv mirrorURL)
 	[ -n "$url" ] || exit 0
@@ -1542,11 +1554,25 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	fail="$RUN/mirror.fail"
 	[ -f "$fail" ] && [ -z "$(find "$fail" -mmin +60 -print)" ] && exit 0    # nach einem Fehlschlag 60 Minuten Pause
 	rm -f "$fail"
+	re_hp='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
+	# ohne Protokoll: erst https, dann http ausprobieren
+	if ! [[ $url == *://* ]]; then
+		hp=${url#//}
+		if ! [[ $hp =~ $re_hp ]] || [[ $hp == *..* ]]; then log "mirrorURL ungültig: ${url:0:80}"; touch "$fail"; exit 1; fi
+		found=""
+		for proto in https http; do
+			if curl -fsSIL --max-time 30 -o /dev/null "$proto://$hp" 2>/dev/null \
+			|| curl -fsSL --max-time 30 -o /dev/null "$proto://$hp" 2>/dev/null; then found=$proto; break; fi
+		done
+		[ -n "$found" ] || { log "mirrorURL ohne Protokoll: weder https noch http erreichbar ($hp)"; touch "$fail"; exit 1; }
+		url="$found://$hp"
+		log "mirrorURL ohne Protokoll: $found erkannt -> $url"
+	fi
 	re_url='^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
 	if ! [[ $url =~ $re_url ]] || [[ $url == *..* ]]; then
 		log "mirrorURL ist keine gültige http(s)-Adresse: ${url:0:80}"; touch "$fail"; exit 1
 	fi
-	host=${url#*://}; host=${host%%/*}
+	host=${url#*://}; host=${host%%/*}; host=${host,,}
 	work=$(mktemp -d "$MUSIC/.mirror.XXXXXX") || exit 1
 	trap 'rm -rf "$work"' EXIT
 	cd "$work" || exit 1
@@ -1556,7 +1582,29 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	if [ -z "$(find "$work/$host" -type f -print -quit 2>/dev/null)" ]; then
 		log "Spiegelung fehlgeschlagen: nichts geladen von $url (siehe mirror_wget.log)"; touch "$fail"; exit 1
 	fi
-	cid=$("$IPFS" add -rQ "$work/$host" 2>/dev/null | tail -n1)
+	# Einstiegspunkt ist die genau angegebene Adresse: index.html im Wurzelordner leitet dorthin weiter
+	# (der Ordner <host>/ bleibt komplett erhalten, damit die relativen Links der Seite funktionieren)
+	path=${url#*://}; path=${path#"${path%%/*}"}; path=${path%%#*}          # Pfadanteil nach dem (ggf. großgeschriebenen) Host
+	entry=""
+	for p in "$path" "$(pdec "$path")"; do
+		if [ -z "$p" ] || [ "$p" = "/" ]; then cands=("$host/index.html" "$host/index.htm")
+		elif [[ $p == */ ]]; then cands=("$host${p}index.html" "$host${p}index.htm")
+		else cands=("$host$p" "$host$p.html" "$host$p/index.html"); fi
+		for c in "${cands[@]}"; do [ -f "$work/$c" ] && { entry=$c; break 2; }; done
+	done
+	if [ -n "$entry" ] && [ ! -e "$work/index.html" ]; then
+		enc=$(path_enc "$entry")
+		cat > "$work/index.html" <<EOH
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>ToolIPFS</title>
+<meta http-equiv="refresh" content="0; url=$enc"><script>location.replace("$enc");</script></head>
+<body><a href="$enc">$enc</a></body></html>
+EOH
+		log "Einstiegspunkt: $entry"
+	else
+		log "Einstiegspunkt der Adresse nicht gefunden - der Wurzelordner wird veröffentlicht"
+	fi
+	cid=$("$IPFS" add -rQ "$work" 2>/dev/null | tail -n1)
 	valid_cid "$cid" || { log "Spiegelung: ipfs add fehlgeschlagen"; touch "$fail"; exit 1; }
 	timeout 600 "$IPFS" name publish --allow-offline "$cid" >/dev/null 2>&1 \
 		|| { log "Spiegelung: ipfs name publish fehlgeschlagen ($cid)"; touch "$fail"; exit 1; }
