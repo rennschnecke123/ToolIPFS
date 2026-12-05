@@ -28,6 +28,7 @@
 #   gatewayLAN:1          Gateway auf 0.0.0.0 statt 127.0.0.1 (Standard: nur lokal)
 #   worldWritable:1       chmod 777 statt ug+rwX,o+rX (Standard: kein 777)
 #   maxFriendBytes:<n>    Größenlimit je Freund beim Sync (Standard 5 GiB)
+#   mirrorURL:<url>       einmalige Spiegelung einer Webseite -> IPNS dieses Knotens (nur bei Automatik aus und restartEngine 0/leer)
 #   fetchListHiddenDirs:0 YouTube-Liste: nur sichtbare symbolische Ordner in data/ (0, Standard) oder auch reale/versteckte (1)
 #   importRetries:3       Wiederholungen für fehlgeschlagene Importe (import-failed/), 0 = keine
 #   importRetryMinutes:60 Wartezeit vor jeder Wiederholung
@@ -41,7 +42,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.11.1
+RIPFSD_VERSION=1.12.0
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -242,6 +243,12 @@ showArchiveOnline:1
 # automatic snapshot (0:no; 1:auto; 2:auto + clean)
 autoSnapshot:0
 
+# one-time mirror of a website into ipfs (http/https URL). It runs when this value is not empty,
+# the automation is stopped (file ipfs-urls.delete-this-file-2-START-AUTOMATION exists) and
+# restartEngine is 0 or empty. The page is downloaded, the IPNS name of this node is set to its CID
+# and this value is cleared again.
+mirrorURL:
+
 # CID of icon.png (favicon of the website). Fetched from ipfs when ~/.ipfs/music/icon.png
 # is missing, stored in ipfs when it is not there yet (empty value: no icon)
 iconCid:QmSjJjEgjXUXGWWPWy19MQHapATexnHGVhS95SqcqS9HKH
@@ -269,6 +276,11 @@ playerSudo:1
 # digital volume of mpg123 in percent, applies from the next song
 # (empty: unchanged = 100 %, 0: mute). Change it with: ripfsd.sh volume 60
 audioVolume:
+
+# live control of the digital volume while a song is playing (0:no, 1:yes).
+# 1: mpg123 runs in remote mode and takes "ripfsd.sh volume 40" / "+5" / "-5" immediately (also from
+# desktop keyboard shortcuts). Experimental; if playback breaks set it back to 0.
+audioRemote:0
 
 # ALSA mixer control that is set before every song, e.g. Master or PCM (empty: the mixer is not touched).
 # Needs alsa-utils (amixer). If set, "ripfsd.sh volume" changes this mixer instead (takes effect at once).
@@ -1096,8 +1108,8 @@ b2i_publish() {
 <html>
 <head prefix="og: https://ogp.me/ns#">
 <meta charset="utf-8"/>
-<title> Ripfs - $th </title>
-<meta property="og:title" content="Ripfs - $th" />
+<title> ToolIPFS - $th </title>
+<meta property="og:title" content="ToolIPFS - $th" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 $fav
 <meta property="og:image" content="/ipfs/$iconIPFS/ipfs-urls-pic.png" />
@@ -1522,6 +1534,37 @@ job_files2dir() (     # */5
 	done
 )
 
+job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) -> IPNS dieses Knotens auf die ermittelte CID
+	url=$(cfgv mirrorURL)
+	[ -n "$url" ] || exit 0
+	[ -e "$F_START" ] || exit 0                                              # Automatik muss aus sein (START-Datei vorhanden)
+	re=$(cfgv restartEngine); { [ -z "$re" ] || [ "$re" = 0 ]; } || exit 0   # restartEngine 0 oder leer
+	fail="$RUN/mirror.fail"
+	[ -f "$fail" ] && [ -z "$(find "$fail" -mmin +60 -print)" ] && exit 0    # nach einem Fehlschlag 60 Minuten Pause
+	rm -f "$fail"
+	re_url='^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
+	if ! [[ $url =~ $re_url ]] || [[ $url == *..* ]]; then
+		log "mirrorURL ist keine gültige http(s)-Adresse: ${url:0:80}"; touch "$fail"; exit 1
+	fi
+	host=${url#*://}; host=${host%%/*}
+	work=$(mktemp -d "$MUSIC/.mirror.XXXXXX") || exit 1
+	trap 'rm -rf "$work"' EXIT
+	cd "$work" || exit 1
+	log "Spiegelung von $url startet"
+	timeout 7200 wget -m -E -k -p -e robots=off --no-parent --level=10 --timeout=60 --tries=3 --quota=2g \
+		-U "Mozilla/5.0 (X11; Linux x86_64)" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
+	if [ -z "$(find "$work/$host" -type f -print -quit 2>/dev/null)" ]; then
+		log "Spiegelung fehlgeschlagen: nichts geladen von $url (siehe mirror_wget.log)"; touch "$fail"; exit 1
+	fi
+	cid=$("$IPFS" add -rQ "$work/$host" 2>/dev/null | tail -n1)
+	valid_cid "$cid" || { log "Spiegelung: ipfs add fehlgeschlagen"; touch "$fail"; exit 1; }
+	timeout 600 "$IPFS" name publish --allow-offline "$cid" >/dev/null 2>&1 \
+		|| { log "Spiegelung: ipfs name publish fehlgeschlagen ($cid)"; touch "$fail"; exit 1; }
+	echo "$cid" >> "$MUSIC/.mirror.cid"                                      # gespiegelte Seiten bleiben von der Bereinigung verschont
+	sed -i 's|^mirrorURL:.*|mirrorURL:|' "$CONF"
+	log "Webseite gespiegelt: $url -> $cid, IPNS gesetzt, mirrorURL geleert"
+)
+
 job_publish_id() (    # stündlich
 	id=$("$IPFS" id -f="<id>" 2>/dev/null)
 	valid_peer "$id" || { log "ripfs-id: ipfs liefert keine gültige ID - Datei bleibt unverändert"; exit 0; }
@@ -1606,6 +1649,9 @@ job_space() (         # */5 (3.sh): Pin-Bereinigung mit Sicherungen
 			[ -s "$KEEP" ] || { log "keep.txt leer - nichts wird gelöscht"; exit 1; }
 			excl=(-e "$JS_CID_DEFAULT" -e QmTCb9Xag5JZNH869f8YKnGTWjRu1a8rNhXw5ti5XREo5i)
 			for x in "$(js_cid)" "$(notes_cid)" "$(cat "$MUSIC/.notes.cid" 2>/dev/null)" "$(cat "$MUSIC/.toolipfs.js.cid" 2>/dev/null)" "$(icon_cid)" "$(cat "$MUSIC/.icon.cid" 2>/dev/null)"; do [ -n "$x" ] && excl+=(-e "$x"); done
+			if [ -f "$MUSIC/.mirror.cid" ]; then
+				while IFS= read -r x; do valid_cid "$x" && excl+=(-e "$x"); done < "$MUSIC/.mirror.cid"
+			fi
 			printf '%s\n' "$pins" | grep -v -F "${excl[@]}" \
 			| while IFS= read -r id; do
 				[ -n "$id" ] || continue
@@ -2537,7 +2583,7 @@ tick() {
 	if [ $((m % 5)) -eq 0 ]; then
 		run space job_space;       run autofriends job_autofriends; run files2dir job_files2dir
 		run delete_ipfs job_delete_ipfs; run concat_mp4 job_concat_mp4
-		run snapshot_import job_snapshot_import; run export job_export
+		run snapshot_import job_snapshot_import; run export job_export; run mirror job_mirror
 	fi
 	# --- alle 15 Minuten ---
 	if [ $((m % 15)) -eq 0 ]; then
