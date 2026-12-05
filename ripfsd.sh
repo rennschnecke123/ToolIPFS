@@ -42,7 +42,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.1
+RIPFSD_VERSION=1.12.2
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -1572,27 +1572,27 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	if ! [[ $url =~ $re_url ]] || [[ $url == *..* ]]; then
 		log "mirrorURL ist keine gültige http(s)-Adresse: ${url:0:80}"; touch "$fail"; exit 1
 	fi
-	host=${url#*://}; host=${host%%/*}; host=${host,,}
 	work=$(mktemp -d "$MUSIC/.mirror.XXXXXX") || exit 1
 	trap 'rm -rf "$work"' EXIT
 	cd "$work" || exit 1
 	log "Spiegelung von $url startet"
-	timeout 7200 wget -m -E -k -p -e robots=off --no-parent --level=10 --timeout=60 --tries=3 --quota=2g \
-		-U "Mozilla/5.0 (X11; Linux x86_64)" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
-	if [ -z "$(find "$work/$host" -type f -print -quit 2>/dev/null)" ]; then
+	# gleiche wget-Schalter wie job_snapshot (ohne Host-Ordner, -nH); die Seite landet in $work/site/
+	timeout 7200 wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
+		-m --convert-links --page-requisites -nH --level=3 --quota=2g -P "$work/site" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
+	if [ -z "$(find "$work/site" -type f -print -quit 2>/dev/null)" ]; then
 		log "Spiegelung fehlgeschlagen: nichts geladen von $url (siehe mirror_wget.log)"; touch "$fail"; exit 1
 	fi
-	# Einstiegspunkt ist die genau angegebene Adresse: index.html im Wurzelordner leitet dorthin weiter
-	# (der Ordner <host>/ bleibt komplett erhalten, damit die relativen Links der Seite funktionieren)
-	path=${url#*://}; path=${path#"${path%%/*}"}; path=${path%%#*}          # Pfadanteil nach dem (ggf. großgeschriebenen) Host
+	# Einstiegspunkt ist die genau angegebene Adresse: index.html im Wurzelordner leitet nach site/<Adresse> weiter
+	# (wie bei job_snapshot liegt eine index.html im Wurzelordner; die Seite selbst bleibt unverändert in site/)
+	path=${url#*://}; path=${path#"${path%%/*}"}; path=${path%%#*}          # Pfadanteil nach dem Host
 	entry=""
 	for p in "$path" "$(pdec "$path")"; do
-		if [ -z "$p" ] || [ "$p" = "/" ]; then cands=("$host/index.html" "$host/index.htm")
-		elif [[ $p == */ ]]; then cands=("$host${p}index.html" "$host${p}index.htm")
-		else cands=("$host$p" "$host$p.html" "$host$p/index.html"); fi
-		for c in "${cands[@]}"; do [ -f "$work/$c" ] && { entry=$c; break 2; }; done
+		if [ -z "$p" ] || [ "$p" = "/" ]; then cands=("index.html" "index.htm")
+		elif [[ $p == */ ]]; then cands=("${p#/}index.html" "${p#/}index.htm")
+		else cands=("${p#/}" "${p#/}.html" "${p#/}/index.html"); fi
+		for c in "${cands[@]}"; do [ -f "$work/site/$c" ] && { entry="site/$c"; break 2; }; done
 	done
-	if [ -n "$entry" ] && [ ! -e "$work/index.html" ]; then
+	if [ -n "$entry" ]; then
 		enc=$(path_enc "$entry")
 		cat > "$work/index.html" <<EOH
 <!DOCTYPE html>
@@ -1608,6 +1608,7 @@ EOH
 	valid_cid "$cid" || { log "Spiegelung: ipfs add fehlgeschlagen"; touch "$fail"; exit 1; }
 	timeout 600 "$IPFS" name publish --allow-offline "$cid" >/dev/null 2>&1 \
 		|| { log "Spiegelung: ipfs name publish fehlgeschlagen ($cid)"; touch "$fail"; exit 1; }
+	echo "$cid" > /tmp/lastId.txt                                            # wie bei der Website-Veröffentlichung (job_snapshot liest sie)
 	echo "$cid" >> "$MUSIC/.mirror.cid"                                      # gespiegelte Seiten bleiben von der Bereinigung verschont
 	sed -i 's|^mirrorURL:.*|mirrorURL:|' "$CONF"
 	log "Webseite gespiegelt: $url -> $cid, IPNS gesetzt, mirrorURL geleert"
