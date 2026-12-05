@@ -42,7 +42,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.2
+RIPFSD_VERSION=1.12.3
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -1074,7 +1074,7 @@ b2i_publish() {
 		tor=$({ cat /var/lib/tor/hidden_service/hostname 2>/dev/null || sudo -n cat /var/lib/tor/hidden_service/hostname 2>/dev/null; } | tr -d '[:space:]')
 		hid=$("$IPFS" id -f="<id>" 2>/dev/null)
 		if [[ $tor =~ ^[a-z2-7]{16,56}\.onion$ ]] && valid_peer "$hid"; then
-			qrencode -o ipfs-urls.png "use Orbot (https://play.google.com/store/apps/details?id=org.torproject.android) for: http://$tor/ipns/$hid" \
+			qrencode -o ipfs-urls.png "use Orbot (https://orbot.app/) for: http://$tor/ipns/$hid" \
 				&& "$IPFS" add -rwQ ipfs-urls.png >/dev/null 2>&1
 		else
 			log "QR-Code übersprungen: Tor-Hostname (/var/lib/tor/hidden_service/hostname) oder ipfs-ID nicht verfügbar"
