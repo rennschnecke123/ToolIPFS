@@ -42,7 +42,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.3
+RIPFSD_VERSION=1.12.4
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -173,6 +173,10 @@ importShazam:0
 
 # hand exported data over to the song recognition (0:no, 1:yes)
 moveExported:0
+
+# days after which files that the song recognition could not identify (folder mp3-unknown) are deleted
+# (empty or 0: never delete; a missing key means 3)
+unknownKeepDays:3
 
 # create an mp3 sampler from random songs (0:no, 1:yes)
 createMp3Sampler:0
@@ -347,6 +351,7 @@ declare -A JOB_DIRS=(
 	[files2dir]="$MUSIC/files2dir"
 	[publish_id]="$MUSIC/ripfs-id.txt"
 	[recognize]="$MUSIC/mp3-out:$MUSIC/mp3-unknown:$MUSIC/mp3-in"
+	[unknown_cleanup]="$MUSIC/mp3-unknown"
 	[mark_import]="$MUSIC/import:$MUSIC/data"
 	[cam_import]="$MUSIC/import"
 	[clean_filenames]="$MUSIC/clean-filenames"
@@ -1663,6 +1668,19 @@ job_recognize() (     # */15 (2.sh): nichts wird mehr ungeprüft gelöscht
 	find "$IN" -mindepth 1 -empty -mmin +60 -delete
 )
 
+job_unknown_cleanup() ( # stündlich: unerkannte Dateien (mp3-unknown) nach unknownKeepDays Tagen löschen
+	if grep -qE '^[[:space:]]*unknownKeepDays[[:space:]]*:' "$CONF" 2>/dev/null; then
+		days=$(cfgv unknownKeepDays | tr -dc '0-9'); days=$((10#${days:-0}))
+	else days=3; fi
+	[ "$days" -gt 0 ] || exit 0
+	d="$MUSIC/mp3-unknown"; [ -d "$d" ] || exit 0
+	# ctime = Zeitpunkt des Verschiebens hierher (die Änderungszeit der Datei stammt vom Original)
+	n=$(find "$d" -mindepth 1 -type f -cmin "+$((days * 1440))" -print -delete | wc -l)
+	[ "$n" -gt 0 ] && log "mp3-unknown: $n Datei(en) älter als $days Tage gelöscht"
+	find "$d" -mindepth 1 -type d -empty -delete
+	exit 0
+)
+
 job_apt() (           # täglich 00:00
 	export DEBIAN_FRONTEND=noninteractive
 	sudo -n apt-get -y update && sudo -n apt-get -y upgrade
@@ -2648,7 +2666,7 @@ tick() {
 		run auto_snapshot job_auto_snapshot; run backup job_backup; run backup_prune job_backup_prune
 		run random_friends job_random_friends; run data2web job_data2web
 		run links_archive job_links_archive
-		run trash job_trash;       run logrotate job_logrotate
+		run trash job_trash;       run logrotate job_logrotate; run unknown_cleanup job_unknown_cleanup
 		run update job_update;     run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon
 	fi
 	# --- täglich 00:00 ---
