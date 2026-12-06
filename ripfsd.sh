@@ -42,7 +42,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.4
+RIPFSD_VERSION=1.12.5
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -2070,7 +2070,7 @@ job_export() (        # */5: eine Runde, keine Endlosschleife mehr
 	touch "$EF"; trap 'rm -f "$EF"' EXIT
 	find "$e" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | shuf | while IFS= read -r name; do
 		automation_on || break
-		cd "$e/$name" || continue
+		cd "$e/$name" 2>/dev/null || continue          # (kann schon als leerer Ordner entfernt worden sein)
 		b2i_rebuild
 		flatten_into "$e/$name" "$e/$name"
 		# *.txt und *.m3u (z. B. ipfs-urls.txt, Playlisten) werden nicht nach exported übernommen. Sie kommen nach
@@ -2082,14 +2082,24 @@ job_export() (        # */5: eine Runde, keine Endlosschleife mehr
 			&& find "$ign" -type f -exec touch {} +                 # Frist von 2 h beginnt jetzt
 		fi
 		find "$e" -mindepth 1 -empty -delete
-		# übrige Dateien nach exported/<name>/ (ohne Überschreiben)
+		# übrige Dateien nach exported/<name>/: nie überschreiben; identische Datei schon vorhanden = Quelle löschen,
+		# gleicher Name mit anderem Inhalt = mit Zählerpräfix ablegen
 		if [ -n "$(find "$e/$name" -maxdepth 1 -type f -print -quit 2>/dev/null)" ]; then
-			mkdir -p "$MUSIC/exported/$name" \
-			&& find "$e/$name" -maxdepth 1 -type f -exec mv -n -t "$MUSIC/exported/$name" {} + \
-			&& rmdir "$e/$name" 2>/dev/null
+			x="$MUSIC/exported/$name"; mkdir -p "$x"
+			find "$e/$name" -maxdepth 1 -type f -print0 | while IFS= read -r -d '' f; do
+				b=${f##*/}; dest="$x/$b"; n=1
+				if [ -e "$dest" ] && cmp -s "$f" "$dest"; then rm -f -- "$f"; continue; fi
+				while [ -e "$dest" ]; do dest="$x/${n}_$b"; n=$((n+1)); done
+				mv -n -- "$f" "$dest"
+			done
 			fix_perms "$MUSIC/exported"
 		fi
+		# Aufräumen: nur Symlinks und leere Ordner bleiben übrig -> weg (auch der Ordner export/<name> selbst)
+		cd "$e" || continue
+		find "$e/$name" -type l -delete 2>/dev/null
+		find "$e/$name" -depth -type d -empty -delete 2>/dev/null
 	done
+	exit 0
 )
 
 make_links() (        # $1 = Basisordner; Menschen-lesbare Symlinks
