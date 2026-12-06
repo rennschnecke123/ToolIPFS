@@ -29,7 +29,7 @@
 #   worldWritable:1       chmod 777 statt ug+rwX,o+rX (Standard: kein 777)
 #   maxFriendBytes:<n>    Größenlimit je Freund beim Sync (Standard 5 GiB)
 #   mirrorURL:<url>       einmalige Spiegelung einer Webseite -> IPNS dieses Knotens (nur bei Automatik aus und restartEngine 0/leer)
-#   mirrorIPNS:<name>     beim Start des Daemons wird mirrorURL auf http://127.0.0.1:8080/ipns/<name> gesetzt
+#   mirrorIPNS:<name>     nach dem Start des Daemons wird <name> aufgelöst und mirrorURL auf http://localhost:8080/ipfs/<CID> gesetzt
 #   mirrorLevel:10  mirrorMaxGB:10  mirrorMaxHours:5   Grenzen der Spiegelung (leer = Standard, 0 = unbegrenzt)
 #   fetchListHiddenDirs:0 YouTube-Liste: nur sichtbare symbolische Ordner in data/ (0, Standard) oder auch reale/versteckte (1)
 #   importRetries:3       Wiederholungen für fehlgeschlagene Importe (import-failed/), 0 = keine
@@ -44,7 +44,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.7
+RIPFSD_VERSION=1.12.9
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -256,9 +256,10 @@ autoSnapshot:0
 # and this value is cleared again.
 mirrorURL:
 
-# IPNS name (peer ID or DNSLink domain) to mirror from this node's gateway. When set, mirrorURL is
-# set to http://127.0.0.1:8080/ipns/<mirrorIPNS> - only when the daemon starts (not at an update restart).
-# It overwrites mirrorURL and stays set, so the mirror runs again at every start; empty it to stop that.
+# IPNS name (peer ID or DNSLink domain) to mirror via this node's gateway. When set, it is resolved once
+# after the daemon has started (not at an update restart, and only when the mirror may run) and
+# mirrorURL is set to http://localhost:8080/ipfs/<resolved CID>, overwriting mirrorURL.
+# It stays set, so the mirror runs again at every start; empty it to stop that.
 mirrorIPNS:
 
 # limits of that mirror (empty: the default; 0: no limit)
@@ -1567,13 +1568,31 @@ path_enc() {
 pdec() { printf '%b' "${1//%/\\x}"; }          # %XX -> Zeichen
 
 job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) -> IPNS dieses Knotens auf die ermittelte CID
-	url=$(cfgv mirrorURL)
-	[ -n "$url" ] || exit 0
+	pend="$RUN/mirror.ipns.pending"
+	[ -f "$pend" ] || [ -n "$(cfgv mirrorURL)" ] || exit 0
 	[ -e "$F_START" ] || exit 0                                              # Automatik muss aus sein (START-Datei vorhanden)
 	re=$(cfgv restartEngine); { [ -z "$re" ] || [ "$re" = 0 ]; } || exit 0   # restartEngine 0 oder leer
 	fail="$RUN/mirror.fail"
 	[ -f "$fail" ] && [ -z "$(find "$fail" -mmin +60 -print)" ] && exit 0    # nach einem Fehlschlag 60 Minuten Pause
 	rm -f "$fail"
+	# mirrorIPNS (seit dem Start des Daemons vorgemerkt): IPNS auflösen -> mirrorURL = http://localhost:8080/ipfs/<CID>
+	if [ -f "$pend" ]; then
+		mi=$(cfgv mirrorIPNS)
+		if [ -z "$mi" ]; then rm -f "$pend"
+		else
+			r=$(timeout 300 "$IPFS" name resolve "$mi" 2>/dev/null | head -n1 | tr -d '[:space:]')
+			rest=${r#/ipfs/}; rcid=${rest%%/*}
+			if [[ $r == /ipfs/* ]] && valid_cid "$rcid"; then
+				set_conf mirrorURL "http://localhost:8080/ipfs/$rest" && rm -f "$pend"
+				log "mirrorIPNS $mi aufgelöst -> mirrorURL http://localhost:8080/ipfs/$rest"
+			else
+				log "mirrorIPNS $mi lässt sich nicht auflösen (Daemon online? Antwort: ${r:0:60}) - neuer Versuch in 60 Minuten"
+				touch "$fail"; exit 1
+			fi
+		fi
+	fi
+	url=$(cfgv mirrorURL)
+	[ -n "$url" ] || exit 0
 	re_hp='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
 	# ohne Protokoll: erst https, dann http ausprobieren
 	if ! [[ $url == *://* ]]; then
@@ -2466,14 +2485,16 @@ mixer_apply() {
 	"${pre[@]}" amixer "${a[@]}" -q sset "$ctl" "${vol}%" >/dev/null 2>&1 || { log "Mixer: amixer sset $ctl ${vol}% fehlgeschlagen"; return 3; }
 }
 
-# mirrorIPNS gesetzt -> mirrorURL = http://127.0.0.1:8080/ipns/<mirrorIPNS> (nur beim Start des Daemons aufgerufen)
+# mirrorIPNS gesetzt -> Auflösung vormerken (beim Start des Daemons aufgerufen). Aufgelöst wird erst in job_mirror,
+# weil der ipfs-Daemon beim Start noch nicht läuft.
 mirror_from_ipns() {
 	local mi; mi=$(cfgv mirrorIPNS)
+	rm -f "$RUN/mirror.ipns.pending"
 	[ -n "$mi" ] || return 0
 	if valid_peer "$mi" || { [[ $mi =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ $mi != *..* ]]; }; then
-		set_conf mirrorURL "http://127.0.0.1:8080/ipns/$mi" && log "mirrorIPNS: mirrorURL gesetzt auf http://127.0.0.1:8080/ipns/$mi"
+		touch "$RUN/mirror.ipns.pending" && log "mirrorIPNS $mi: wird aufgelöst, sobald die Spiegelung laufen darf"
 	else
-		log "mirrorIPNS ungültig (erlaubt: Peer-ID oder Domain) - mirrorURL bleibt unverändert: ${mi:0:60}"
+		log "mirrorIPNS ungültig (erlaubt: Peer-ID oder Domain) - wird ignoriert: ${mi:0:60}"
 	fi
 }
 
