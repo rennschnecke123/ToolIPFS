@@ -29,6 +29,8 @@
 #   worldWritable:1       chmod 777 statt ug+rwX,o+rX (Standard: kein 777)
 #   maxFriendBytes:<n>    Größenlimit je Freund beim Sync (Standard 5 GiB)
 #   mirrorURL:<url>       einmalige Spiegelung einer Webseite -> IPNS dieses Knotens (nur bei Automatik aus und restartEngine 0/leer)
+#   mirrorIPNS:<name>     beim Start des Daemons wird mirrorURL auf http://127.0.0.1:8080/ipns/<name> gesetzt
+#   mirrorLevel:10  mirrorMaxGB:10  mirrorMaxHours:5   Grenzen der Spiegelung (leer = Standard, 0 = unbegrenzt)
 #   fetchListHiddenDirs:0 YouTube-Liste: nur sichtbare symbolische Ordner in data/ (0, Standard) oder auch reale/versteckte (1)
 #   importRetries:3       Wiederholungen für fehlgeschlagene Importe (import-failed/), 0 = keine
 #   importRetryMinutes:60 Wartezeit vor jeder Wiederholung
@@ -42,7 +44,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.5
+RIPFSD_VERSION=1.12.7
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -253,6 +255,19 @@ autoSnapshot:0
 # restartEngine is 0 or empty. The page is downloaded, the IPNS name of this node is set to its CID
 # and this value is cleared again.
 mirrorURL:
+
+# IPNS name (peer ID or DNSLink domain) to mirror from this node's gateway. When set, mirrorURL is
+# set to http://127.0.0.1:8080/ipns/<mirrorIPNS> - only when the daemon starts (not at an update restart).
+# It overwrites mirrorURL and stays set, so the mirror runs again at every start; empty it to stop that.
+mirrorIPNS:
+
+# limits of that mirror (empty: the default; 0: no limit)
+# maximum link depth from the given address
+mirrorLevel:10
+# maximum amount of data to download in GB
+mirrorMaxGB:10
+# maximum duration in hours (what has been downloaded until then is still published)
+mirrorMaxHours:5
 
 # CID of icon.png (favicon of the website). Fetched from ipfs when ~/.ipfs/music/icon.png
 # is missing, stored in ipfs when it is not there yet (empty value: no icon)
@@ -1582,8 +1597,16 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	cd "$work" || exit 1
 	log "Spiegelung von $url startet"
 	# gleiche wget-Schalter wie job_snapshot (ohne Host-Ordner, -nH); die Seite landet in $work/site/
-	timeout 7200 wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
-		-m --convert-links --page-requisites -nH --level=3 --quota=2g -P "$work/site" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
+	# Grenzen aus der Config (leer/fehlt = Standard, 0 = unbegrenzt)
+	lvl=$(cfgv mirrorLevel | tr -dc '0-9'); lvl=$((10#${lvl:-10}))
+	gb=$(cfgv mirrorMaxGB | tr -dc '0-9');  gb=$((10#${gb:-10}))
+	hrs=$(cfgv mirrorMaxHours | tr -dc '0-9'); hrs=$((10#${hrs:-5}))
+	tmo=(); [ "$hrs" -gt 0 ] && tmo=(timeout "$((hrs * 3600))")
+	log "Grenzen: Ebenen $([ "$lvl" -gt 0 ] && echo "$lvl" || echo unbegrenzt), Größe $([ "$gb" -gt 0 ] && echo "$gb GB" || echo unbegrenzt), Zeit $([ "$hrs" -gt 0 ] && echo "$hrs h" || echo unbegrenzt)"
+	"${tmo[@]}" wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
+		-m --convert-links --page-requisites -nH --level="$([ "$lvl" -gt 0 ] && echo "$lvl" || echo inf)" \
+		--quota="$([ "$gb" -gt 0 ] && echo "${gb}g" || echo inf)" -P "$work/site" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
+	[ $? -eq 124 ] && log "Zeitlimit von $hrs h erreicht - die bis dahin geladenen Daten werden veröffentlicht"
 	if [ -z "$(find "$work/site" -type f -print -quit 2>/dev/null)" ]; then
 		log "Spiegelung fehlgeschlagen: nichts geladen von $url (siehe mirror_wget.log)"; touch "$fail"; exit 1
 	fi
@@ -2443,6 +2466,17 @@ mixer_apply() {
 	"${pre[@]}" amixer "${a[@]}" -q sset "$ctl" "${vol}%" >/dev/null 2>&1 || { log "Mixer: amixer sset $ctl ${vol}% fehlgeschlagen"; return 3; }
 }
 
+# mirrorIPNS gesetzt -> mirrorURL = http://127.0.0.1:8080/ipns/<mirrorIPNS> (nur beim Start des Daemons aufgerufen)
+mirror_from_ipns() {
+	local mi; mi=$(cfgv mirrorIPNS)
+	[ -n "$mi" ] || return 0
+	if valid_peer "$mi" || { [[ $mi =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ $mi != *..* ]]; }; then
+		set_conf mirrorURL "http://127.0.0.1:8080/ipns/$mi" && log "mirrorIPNS: mirrorURL gesetzt auf http://127.0.0.1:8080/ipns/$mi"
+	else
+		log "mirrorIPNS ungültig (erlaubt: Peer-ID oder Domain) - mirrorURL bleibt unverändert: ${mi:0:60}"
+	fi
+}
+
 # Schlüssel in der ripfs.conf setzen (ersetzen oder anhängen)
 set_conf() {   # $1 = Schlüssel, $2 = Wert
 	[[ $1 =~ ^[A-Za-z0-9_]+$ ]] || return 1
@@ -2620,6 +2654,7 @@ boot_init() {
 	find "$MUSIC/data/" -mmin +15 -empty -delete 2>/dev/null
 	fix_perms "$MUSIC"
 	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
+	mirror_from_ipns                              # nur beim echten Start des Daemons
 	fi
 	"$IPFS" init >/dev/null 2>&1
 	if cfg gatewayLAN 1; then "$IPFS" config Addresses.Gateway /ip4/0.0.0.0/tcp/8080 >/dev/null 2>&1
