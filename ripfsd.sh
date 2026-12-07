@@ -44,7 +44,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.11
+RIPFSD_VERSION=1.12.12
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -1568,6 +1568,30 @@ path_enc() {
 }
 pdec() { printf '%b' "${1//%/\\x}"; }          # %XX -> Zeichen
 
+# Einstiegsseiten, die nur weiterleiten (Import: location.href = "/ipfs/<CID>/index.html"; Spiegelung:
+# location.replace("site/..."), relativ), bis zu 5 Stufen verfolgen. $1 = /ipfs/<CID>[/pfad]; Ausgabe: Endpfad
+# (unverändert $1, wenn es keine Weiterleitung gibt). Jede Stufe wird mit "ipfs resolve" auf Existenz geprüft.
+follow_redirect() {
+	local cur=$1 i f body tgt new
+	for i in 1 2 3 4 5; do
+		case $cur in *.html|*.htm) f=$cur ;; *) f="${cur%/}/index.html" ;; esac
+		body=$(timeout 120 "$IPFS" cat "$f" 2>/dev/null | head -c 2049)
+		[ -n "$body" ] && [ "${#body}" -le 2048 ] || break                       # nur kleine Weiterleitungsseiten
+		tgt=$(printf '%s' "$body" | grep -oE 'location\.(href *!?= *|replace\()"[^"]+"' | head -n1 | sed -E 's/^[^"]*"//; s/"$//')
+		[ -n "$tgt" ] || break
+		tgt=$(printf '%s' "$tgt" | sed -E 's#^https?://[^/]+##')
+		if [[ $tgt == /ipfs/* ]]; then new=$tgt
+		elif [[ $tgt != /* && $tgt != *://* && $tgt != *..* ]]; then new="${f%/*}/$tgt"
+		else break; fi
+		new=${new%%#*}; new=${new%%\?*}
+		valid_cid "$(printf '%s' "${new#/ipfs/}" | cut -d/ -f1)" || break
+		timeout 120 "$IPFS" resolve -r "$new" >/dev/null 2>&1 || break
+		[ "$new" != "$cur" ] || break
+		cur=$new
+	done
+	printf '%s' "$cur"
+}
+
 job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) -> IPNS dieses Knotens auf die ermittelte CID
 	pend="$RUN/mirror.ipns.pending"
 	[ -f "$pend" ] || [ -n "$(cfgv mirrorURL)" ] || exit 0
@@ -1584,15 +1608,10 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 			r=$(timeout 300 "$IPFS" name resolve "$mi" 2>/dev/null | head -n1 | tr -d '[:space:]')
 			rest=${r#/ipfs/}; rcid=${rest%%/*}
 			if [[ $r == /ipfs/* ]] && valid_cid "$rcid"; then
-				# Zeigt der Name auf eine Einstiegsseite, die nur weiterleitet (so veröffentlicht der Import: index.html mit
-				# location.href = "/ipfs/<CID>/index.html"), ist deren Ziel der Einstieg - derselbe Wert wie in lastId.txt
-				tgt=$(timeout 120 "$IPFS" cat "${r%/}/index.html" 2>/dev/null | head -c 8192 \
-					| grep -oE 'location\.href *!?= *"(https?://[^/"]+)?/ipfs/[A-Za-z0-9]+[^"]*"' | head -n1 \
-					| sed -E 's#^[^"]*"(https?://[^/"]+)?(/ipfs/[^"]*)"$#\2#')
-				tcid=${tgt#/ipfs/}; tcid=${tcid%%/*}
-				if [[ $tgt == /ipfs/* ]] && valid_cid "$tcid"; then
-					log "Einstiegsseite von $mi leitet weiter auf $tgt"; rest=${tgt#/ipfs/}
-				fi
+				# Zeigt der Name auf eine reine Weiterleitungsseite (Import: index.html -> /ipfs/<CID>/index.html, derselbe Wert
+				# wie in lastId.txt), ist deren Ziel der Einstieg
+				final=$(follow_redirect "$r")
+				if [ "$final" != "$r" ]; then log "Einstiegsseite von $mi leitet weiter auf $final"; rest=${final#/ipfs/}; fi
 				set_conf mirrorURL "http://localhost:8080/ipfs/$rest" && rm -f "$pend"
 				log "mirrorIPNS $mi aufgelöst -> mirrorURL http://localhost:8080/ipfs/$rest"
 			else
@@ -1632,8 +1651,13 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	hrs=$(cfgv mirrorMaxHours | tr -dc '0-9'); hrs=$((10#${hrs:-5}))
 	tmo=(); [ "$hrs" -gt 0 ] && tmo=(timeout "$((hrs * 3600))")
 	log "Grenzen: Ebenen $([ "$lvl" -gt 0 ] && echo "$lvl" || echo unbegrenzt), Größe $([ "$gb" -gt 0 ] && echo "$gb GB" || echo unbegrenzt), Zeit $([ "$hrs" -gt 0 ] && echo "$hrs h" || echo unbegrenzt)"
+	# Adresse des eigenen Gateways (/ipfs/<CID>/ bzw. /ipns/<Name>/, bei Spiegelung einer Spiegelung zusätzlich site/):
+	# dieses Präfix nicht mitspeichern, sonst entstehen verschachtelte Pfade wie site/ipfs/<CID>/site/ipfs/...
+	cutn=0; gp=${url#*://}; gp=/${gp#*/}
+	if [[ $gp =~ ^/(ipfs|ipns)/[^/?]+ ]]; then cutn=2; [[ $gp =~ ^/(ipfs|ipns)/[^/?]+/site(/|$) ]] && cutn=3; fi
+	[ "$cutn" -gt 0 ] && log "Gateway-Adresse: die ersten $cutn Pfadteile werden nicht mitgespeichert (--cut-dirs=$cutn)"
 	"${tmo[@]}" wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
-		-m --convert-links --page-requisites -nH --level="$([ "$lvl" -gt 0 ] && echo "$lvl" || echo inf)" \
+		-m --convert-links --page-requisites -nH --cut-dirs="$cutn" --level="$([ "$lvl" -gt 0 ] && echo "$lvl" || echo inf)" \
 		--quota="$([ "$gb" -gt 0 ] && echo "${gb}g" || echo inf)" -P "$work/site" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
 	[ $? -eq 124 ] && log "Zeitlimit von $hrs h erreicht - die bis dahin geladenen Daten werden veröffentlicht"
 	if [ -z "$(find "$work/site" -type f -print -quit 2>/dev/null)" ]; then
@@ -1642,6 +1666,11 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	# Einstiegspunkt ist die genau angegebene Adresse: index.html im Wurzelordner leitet nach site/<Adresse> weiter
 	# (wie bei job_snapshot liegt eine index.html im Wurzelordner; die Seite selbst bleibt unverändert in site/)
 	path=${url#*://}; path=${path#"${path%%/*}"}; path=${path%%#*}          # Pfadanteil nach dem Host
+	if [ "$cutn" -gt 0 ]; then                                               # wie wget: die ersten cutn Pfadteile entfallen
+		rem=${path#/}
+		for ((i=0; i<cutn; i++)); do if [[ $rem == */* ]]; then rem=${rem#*/}; else rem=""; fi; done
+		path=${rem:+/$rem}
+	fi
 	entry=""
 	for p in "$path" "$(pdec "$path")"; do
 		if [ -z "$p" ] || [ "$p" = "/" ]; then cands=("index.html" "index.htm")
@@ -1666,9 +1695,6 @@ EOH
 	timeout 600 "$IPFS" name publish --allow-offline "$cid" >/dev/null 2>&1 \
 		|| { log "Spiegelung: ipfs name publish fehlgeschlagen ($cid)"; touch "$fail"; exit 1; }
 	echo "$cid" > /tmp/lastId.txt                                            # wie bei der Website-Veröffentlichung (job_snapshot liest sie)
-	# ipfs-urls-local.html (lokaler Einstieg) zeigt wie nach einem Import auf die neue Veröffentlichung
-	printf '<html><head><script>if (window.location.href != "http://%s:8080/ipfs/%s/index.html") {window.location.href = "http://%s:8080/ipfs/%s/index.html";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="/ipfs/%s/index.html"></a></body></html>\n' "$HOSTNAME" "$cid" "$HOSTNAME" "$cid" "$cid" > "$MUSIC/.ipfs-urls-local.tmp" \
-		&& mv -f "$MUSIC/.ipfs-urls-local.tmp" "$MUSIC/ipfs-urls-local.html"
 	# ipfs-urls-local.html (Weiterleitung auf die lokale Website wie in b2i_publish) zeigt jetzt auf die gespiegelte Seite
 	tgt="http://$HOSTNAME:8080/ipfs/$cid/"; [ -n "$entry" ] && tgt="${tgt}index.html"
 	printf '<html><head><script>if (window.location.href != "%s") {window.location.href = "%s";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="%s"></a></body></html>\n' "$tgt" "$tgt" "$tgt" > "$MUSIC/.ipfs-urls-local.html.tmp" \
