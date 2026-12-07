@@ -44,7 +44,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.9
+RIPFSD_VERSION=1.12.11
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -408,6 +408,7 @@ declare -A JOB_DIRS=(
 	[links_data]="$MUSIC/data"
 	[links_archive]="$MUSIC/data-archive-online"
 	[update]="$MUSIC/script-backups:$MUSIC/.update-last-check"
+	[mirror]="$MUSIC/ipfs-urls-local.html"
 	[fetch_notes]="$MUSIC/toolipfs.png"
 	[fetch_js]="$MUSIC/toolipfs.js"
 	[fetch_icon]="$MUSIC/icon.png"
@@ -1583,6 +1584,15 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 			r=$(timeout 300 "$IPFS" name resolve "$mi" 2>/dev/null | head -n1 | tr -d '[:space:]')
 			rest=${r#/ipfs/}; rcid=${rest%%/*}
 			if [[ $r == /ipfs/* ]] && valid_cid "$rcid"; then
+				# Zeigt der Name auf eine Einstiegsseite, die nur weiterleitet (so veröffentlicht der Import: index.html mit
+				# location.href = "/ipfs/<CID>/index.html"), ist deren Ziel der Einstieg - derselbe Wert wie in lastId.txt
+				tgt=$(timeout 120 "$IPFS" cat "${r%/}/index.html" 2>/dev/null | head -c 8192 \
+					| grep -oE 'location\.href *!?= *"(https?://[^/"]+)?/ipfs/[A-Za-z0-9]+[^"]*"' | head -n1 \
+					| sed -E 's#^[^"]*"(https?://[^/"]+)?(/ipfs/[^"]*)"$#\2#')
+				tcid=${tgt#/ipfs/}; tcid=${tcid%%/*}
+				if [[ $tgt == /ipfs/* ]] && valid_cid "$tcid"; then
+					log "Einstiegsseite von $mi leitet weiter auf $tgt"; rest=${tgt#/ipfs/}
+				fi
 				set_conf mirrorURL "http://localhost:8080/ipfs/$rest" && rm -f "$pend"
 				log "mirrorIPNS $mi aufgelöst -> mirrorURL http://localhost:8080/ipfs/$rest"
 			else
@@ -1656,6 +1666,13 @@ EOH
 	timeout 600 "$IPFS" name publish --allow-offline "$cid" >/dev/null 2>&1 \
 		|| { log "Spiegelung: ipfs name publish fehlgeschlagen ($cid)"; touch "$fail"; exit 1; }
 	echo "$cid" > /tmp/lastId.txt                                            # wie bei der Website-Veröffentlichung (job_snapshot liest sie)
+	# ipfs-urls-local.html (lokaler Einstieg) zeigt wie nach einem Import auf die neue Veröffentlichung
+	printf '<html><head><script>if (window.location.href != "http://%s:8080/ipfs/%s/index.html") {window.location.href = "http://%s:8080/ipfs/%s/index.html";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="/ipfs/%s/index.html"></a></body></html>\n' "$HOSTNAME" "$cid" "$HOSTNAME" "$cid" "$cid" > "$MUSIC/.ipfs-urls-local.tmp" \
+		&& mv -f "$MUSIC/.ipfs-urls-local.tmp" "$MUSIC/ipfs-urls-local.html"
+	# ipfs-urls-local.html (Weiterleitung auf die lokale Website wie in b2i_publish) zeigt jetzt auf die gespiegelte Seite
+	tgt="http://$HOSTNAME:8080/ipfs/$cid/"; [ -n "$entry" ] && tgt="${tgt}index.html"
+	printf '<html><head><script>if (window.location.href != "%s") {window.location.href = "%s";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="%s"></a></body></html>\n' "$tgt" "$tgt" "$tgt" > "$MUSIC/.ipfs-urls-local.html.tmp" \
+		&& mv -f "$MUSIC/.ipfs-urls-local.html.tmp" "$MUSIC/ipfs-urls-local.html" && log "ipfs-urls-local.html zeigt auf $tgt"
 	echo "$cid" >> "$MUSIC/.mirror.cid"                                      # gespiegelte Seiten bleiben von der Bereinigung verschont
 	sed -i 's|^mirrorURL:.*|mirrorURL:|' "$CONF"
 	log "Webseite gespiegelt: $url -> $cid, IPNS gesetzt, mirrorURL geleert"
