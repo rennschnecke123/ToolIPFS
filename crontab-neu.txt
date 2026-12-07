@@ -1,0 +1,4 @@
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+
+# Alles (Jobs, Schleifen, Locks) erledigt ripfsd.sh. Logs: ~/.ipfs/music/logs/, Temporäres: /tmp/ripfsd-<uid>/
+@reboot mkdir -p "$HOME/.ipfs/music/logs" && /bin/ripfsd.sh >> "$HOME/.ipfs/music/logs/ripfsd-boot.log" 2>&1
