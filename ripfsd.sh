@@ -44,7 +44,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.12
+RIPFSD_VERSION=1.12.14
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -1651,20 +1651,22 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	hrs=$(cfgv mirrorMaxHours | tr -dc '0-9'); hrs=$((10#${hrs:-5}))
 	tmo=(); [ "$hrs" -gt 0 ] && tmo=(timeout "$((hrs * 3600))")
 	log "Grenzen: Ebenen $([ "$lvl" -gt 0 ] && echo "$lvl" || echo unbegrenzt), Größe $([ "$gb" -gt 0 ] && echo "$gb GB" || echo unbegrenzt), Zeit $([ "$hrs" -gt 0 ] && echo "$hrs h" || echo unbegrenzt)"
-	# Adresse des eigenen Gateways (/ipfs/<CID>/ bzw. /ipns/<Name>/, bei Spiegelung einer Spiegelung zusätzlich site/):
-	# dieses Präfix nicht mitspeichern, sonst entstehen verschachtelte Pfade wie site/ipfs/<CID>/site/ipfs/...
-	cutn=0; gp=${url#*://}; gp=/${gp#*/}
-	if [[ $gp =~ ^/(ipfs|ipns)/[^/?]+ ]]; then cutn=2; [[ $gp =~ ^/(ipfs|ipns)/[^/?]+/site(/|$) ]] && cutn=3; fi
-	[ "$cutn" -gt 0 ] && log "Gateway-Adresse: die ersten $cutn Pfadteile werden nicht mitgespeichert (--cut-dirs=$cutn)"
+	# Gateway-Adresse (/ipfs/<CID>/... bzw. /ipns/<Name>/...): nur "ipfs"/"ipns" entfällt (--cut-dirs=1). Die Spiegelung beginnt
+	# im Ordner <CID>/ direkt in $work (ohne site/); Links auf andere CIDs (/ipfs/<andere CID>/...) liegen daneben, wie im Gateway.
+	# Alle anderen Adressen landen in $work/site/.
+	cutn=0; base=site; gp=${url#*://}; gp=/${gp#*/}
+	if [[ $gp =~ ^/(ipfs|ipns)/[^/?]+ ]]; then
+		cutn=1; base=""; log "Gateway-Adresse: Spiegelung beginnt im Ordner <$(printf '%s' "${gp#/*/}" | cut -d/ -f1)>/ (--cut-dirs=1, ohne site/)"
+	fi
 	"${tmo[@]}" wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
 		-m --convert-links --page-requisites -nH --cut-dirs="$cutn" --level="$([ "$lvl" -gt 0 ] && echo "$lvl" || echo inf)" \
-		--quota="$([ "$gb" -gt 0 ] && echo "${gb}g" || echo inf)" -P "$work/site" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
+		--quota="$([ "$gb" -gt 0 ] && echo "${gb}g" || echo inf)" -P "$work${base:+/$base}" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
 	[ $? -eq 124 ] && log "Zeitlimit von $hrs h erreicht - die bis dahin geladenen Daten werden veröffentlicht"
-	if [ -z "$(find "$work/site" -type f -print -quit 2>/dev/null)" ]; then
+	if [ -z "$(find "$work${base:+/$base}" -type f -print -quit 2>/dev/null)" ]; then
 		log "Spiegelung fehlgeschlagen: nichts geladen von $url (siehe mirror_wget.log)"; touch "$fail"; exit 1
 	fi
-	# Einstiegspunkt ist die genau angegebene Adresse: index.html im Wurzelordner leitet nach site/<Adresse> weiter
-	# (wie bei job_snapshot liegt eine index.html im Wurzelordner; die Seite selbst bleibt unverändert in site/)
+	# Einstiegspunkt ist die genau angegebene Adresse: index.html im Wurzelordner leitet nach <CID>/... bzw. site/... weiter
+	# (wie bei job_snapshot liegt eine index.html im Wurzelordner; die Seite selbst bleibt unverändert darunter)
 	path=${url#*://}; path=${path#"${path%%/*}"}; path=${path%%#*}          # Pfadanteil nach dem Host
 	if [ "$cutn" -gt 0 ]; then                                               # wie wget: die ersten cutn Pfadteile entfallen
 		rem=${path#/}
@@ -1676,7 +1678,7 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 		if [ -z "$p" ] || [ "$p" = "/" ]; then cands=("index.html" "index.htm")
 		elif [[ $p == */ ]]; then cands=("${p#/}index.html" "${p#/}index.htm")
 		else cands=("${p#/}" "${p#/}.html" "${p#/}/index.html"); fi
-		for c in "${cands[@]}"; do [ -f "$work/site/$c" ] && { entry="site/$c"; break 2; }; done
+		for c in "${cands[@]}"; do [ -f "$work${base:+/$base}/$c" ] && { entry="${base:+$base/}$c"; break 2; }; done
 	done
 	if [ -n "$entry" ]; then
 		enc=$(path_enc "$entry")
