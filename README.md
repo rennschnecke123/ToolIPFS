@@ -1,10 +1,17 @@
-# ripfsd.sh -- Bedienungsanleitung
+# ToolIPFS – Anwenderhandbuch
+
+**ToolIPFS** ist die Gesamtsoftware. `ripfsd.sh` ist der zugehörige Hintergrunddienst.
+
+Diese README ist die textbasierte Ausgabe des Anwenderhandbuchs und kann direkt in einem GitHub-Repository verwendet werden. Alle Arbeitsverzeichnisse werden relocierbar und ausschließlich relativ zu `../music/` beschrieben.
+
+---
 
 **Version:** 1.12.12\
 **Betriebssystem:** Linux\
-**Konfigurationsdatei:** `~/.ipfs/music/ripfs.conf`
+**Hintergrunddienst:** `ripfsd.sh`\
+**Konfigurationsdatei:** `../music/ripfs.conf`
 
-Diese Anleitung beschreibt die Bedienung von ripfsd.sh, die wichtigsten
+ToolIPFS ist die Gesamtsoftware. `ripfsd.sh` ist der zugehörige Hintergrunddienst. Diese Anleitung beschreibt die Bedienung von ToolIPFS, die wichtigsten
 Einstellungen, die Medienverwaltung sowie die Fehlersuche. Sie richtet
 sich an Anwender und enthält keine Code- oder Entwicklungsanalyse.
 
@@ -99,11 +106,11 @@ Der tatsächliche Installationspfad kann abweichen.
 
 ### 3.2 Erster Start
 
-Beim ersten Start wird das Arbeitsverzeichnis `~/.ipfs/music/` angelegt.
+Beim ersten Start wird das Arbeitsverzeichnis `../music/` angelegt.
 Die zentrale Konfigurationsdatei lautet:
 
 ``` text
-~/.ipfs/music/ripfs.conf
+../music/ripfs.conf
 ```
 
 Fehlt die Datei, wird eine Standardkonfiguration angelegt. Beim
@@ -117,14 +124,14 @@ Ein automatischer Start kann über einen Autostart- oder Cron-Eintrag
 eingerichtet werden. Beispiel:
 
 ``` bash
-@reboot mkdir -p "$HOME/.ipfs/music/logs" && /bin/ripfsd.sh >> "$HOME/.ipfs/music/logs/ripfsd-boot.log" 2>&1
+@reboot mkdir -p "../music/logs" && /bin/ripfsd.sh >> "../music/logs/ripfsd-boot.log" 2>&1
 ```
 
 Der Programm-Pfad muss zum tatsächlichen Installationsort passen.
 
 ## 4. Verzeichnisstruktur
 
-Das zentrale Arbeitsverzeichnis ist `~/.ipfs/music/`.
+Das zentrale Arbeitsverzeichnis wird in dieser Anleitung relativ als `../music/` angegeben. Alle weiteren Verzeichnisse und Dateien beziehen sich auf dieses Verzeichnis. Dadurch bleibt die Dokumentation unabhängig vom konkreten Speicherort des Projekts.
 
   Verzeichnis               Bedeutung
   ------------------------- --------------------------------------------
@@ -165,7 +172,7 @@ Die Verzeichnisse werden bei Bedarf angelegt.
 
 ### 5.1 Konfigurationsdatei
 
-Die zentrale Datei ist `~/.ipfs/music/ripfs.conf`. Das Format lautet:
+Die zentrale Datei ist `../music/ripfs.conf`. Das Format lautet:
 
 ``` text
 einstellung:wert
@@ -368,7 +375,7 @@ Dateien werden in die vorgesehenen Importverzeichnisse gelegt.
 Anschließend werden sie je nach Funktion automatisch sortiert,
 verarbeitet und in IPFS abgelegt.
 
-Der temporäre Importbereich ist `~/.ipfs/music/.import/`.
+Der temporäre Importbereich ist `../music/.import/`.
 Fehlgeschlagene oder unterbrochene Importe werden in `import-failed/`
 abgelegt.
 
@@ -513,7 +520,7 @@ enthalten. Die Veröffentlichung erfolgt über IPFS und IPNS.
 ### 10.3 Website lokal aufrufen
 
 Die lokale Weiterleitungsdatei liegt unter
-`~/.ipfs/music/ipfs-urls-local.html`. Das lokale Gateway ist
+`../music/ipfs-urls-local.html`. Das lokale Gateway ist
 standardmäßig über Port 8080 erreichbar:
 
 ``` text
@@ -565,7 +572,7 @@ ob die Eingabedaten gesichert sind.
 
 ## 12. Freunde und Datenaustausch
 
-Die Freundesliste liegt unter `~/.ipfs/music/friends.txt`. Daten anderer
+Die Freundesliste liegt unter `../music/friends.txt`. Daten anderer
 Teilnehmer werden in `friends-archive/` gesammelt.
 
 Je nach Einstellung können Daten importiert, exportiert oder mit einem
@@ -671,7 +678,7 @@ und Ziel sorgfältig prüfen.
 
 ## 15. Protokolle und Statuskontrolle
 
-Die Protokolle befinden sich unter `~/.ipfs/music/logs/`.
+Die Protokolle befinden sich unter `../music/logs/`.
 
   Protokoll              Inhalt
   ---------------------- ------------------------
@@ -686,13 +693,13 @@ Die Protokolle befinden sich unter `~/.ipfs/music/logs/`.
 Letzte Meldungen anzeigen:
 
 ``` bash
-tail -n 50 ~/.ipfs/music/logs/ripfsd-boot.log
+tail -n 50 ../music/logs/ripfsd-boot.log
 ```
 
 Ein Protokoll fortlaufend beobachten:
 
 ``` bash
-tail -f ~/.ipfs/music/logs/music.log
+tail -f ../music/logs/music.log
 ```
 
 Bei Problemen zuerst das Protokoll der betroffenen Funktion prüfen.
@@ -722,7 +729,7 @@ Wenn bereits eine Instanz läuft, keine zweite starten.
 arbeitet mit Standardwerten.
 
 ``` bash
-ls -l ~/.ipfs/music/ripfs.conf
+ls -l ../music/ripfs.conf
 ```
 
 Fehlt die Datei, das Programm einmal starten, damit die
@@ -739,7 +746,7 @@ Wert, doppelter Eintrag, Leerzeichen oder Sonderzeichen im Wert oder
 Änderung an der falschen Datei.
 
 ``` bash
-cat ~/.ipfs/music/ripfs.conf
+cat ../music/ripfs.conf
 ```
 
 Die Schreibweise muss exakt stimmen. Doppelte Einträge vermeiden. Bei
@@ -754,7 +761,7 @@ Steuerdatei vorhanden, Speicherplatzgrenze erreicht oder Eingabedateien
 im falschen Verzeichnis.
 
 ``` bash
-ls -la ~/.ipfs/music/
+ls -la ../music/
 ```
 
 Die Datei `ipfs-urls.delete-this-file-2-START-AUTOMATION` prüfen. Danach
@@ -801,9 +808,9 @@ erreichbar, Datei beschädigt, zu wenig Speicherplatz, benötigtes
 Programm fehlt oder Import wurde unterbrochen.
 
 ``` bash
-ls -lah ~/.ipfs/music/.import/
-ls -l ~/.ipfs/music/ipfs-urls-import-searchlist.txt
-tail -n 100 ~/.ipfs/music/logs/import_run.log
+ls -lah ../music/.import/
+ls -l ../music/ipfs-urls-import-searchlist.txt
+tail -n 100 ../music/logs/import_run.log
 ```
 
 Fehlgeschlagene Importe befinden sich unter `import-failed/`.
@@ -876,7 +883,7 @@ zusätzlichen Platz.
 
 ``` bash
 df -h
-du -sh ~/.ipfs/music/
+du -sh ../music/
 ```
 
 `maxSpace` kontrollieren. Vor manuellen Löschaktionen wichtige Daten und
@@ -889,7 +896,7 @@ Sicherungen prüfen.
 Größenbegrenzung zu niedrig.
 
 ``` bash
-cat ~/.ipfs/music/friends.txt
+cat ../music/friends.txt
 ```
 
 `shareFriends`, `shareData`, `dailySyncFriends`, `handleFriendsData` und
@@ -902,7 +909,7 @@ verfügbar, Downloadgrenze erreicht, Zeitlimit überschritten oder
 IPNS-Auflösung fehlgeschlagen.
 
 ``` bash
-tail -n 100 ~/.ipfs/music/logs/mirror_wget.log
+tail -n 100 ../music/logs/mirror_wget.log
 ```
 
 `mirrorURL`, `mirrorIPNS`, `mirrorLevel`, `mirrorMaxGB` und
@@ -933,7 +940,7 @@ Verzeichnisrechte sind zu restriktiv, Dateien wurden mit sudo angelegt
 oder `worldWritable` ist unpassend eingestellt.
 
 ``` bash
-ls -la ~/.ipfs/music/
+ls -la ../music/
 ```
 
 `worldWritable` kontrollieren. Nicht pauschal das gesamte System für
@@ -980,4 +987,4 @@ df -h
 
 ------------------------------------------------------------------------
 
-*Dokumentation für Anwender von ripfsd.sh -- Version 1.12.12.*
+*ToolIPFS – Anwenderhandbuch | Hintergrunddienst: ripfsd.sh | Version 1.12.12*
