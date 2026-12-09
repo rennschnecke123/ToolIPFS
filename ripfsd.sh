@@ -29,7 +29,6 @@
 #   worldWritable:1       chmod 777 statt ug+rwX,o+rX (Standard: kein 777)
 #   maxFriendBytes:<n>    Größenlimit je Freund beim Sync (Standard 5 GiB)
 #   mirrorURL:<url>       einmalige Spiegelung einer Webseite -> IPNS dieses Knotens (nur bei Automatik aus und restartEngine 0/leer)
-#   mirrorIPNS:<name>     nach dem Start des Daemons wird <name> aufgelöst und mirrorURL auf http://localhost:8080/ipfs/<CID> gesetzt
 #   mirrorLevel:10  mirrorMaxGB:10  mirrorMaxHours:5   Grenzen der Spiegelung (leer = Standard, 0 = unbegrenzt)
 #   fetchListHiddenDirs:0 YouTube-Liste: nur sichtbare symbolische Ordner in data/ (0, Standard) oder auch reale/versteckte (1)
 #   importRetries:3       Wiederholungen für fehlgeschlagene Importe (import-failed/), 0 = keine
@@ -44,7 +43,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.14
+RIPFSD_VERSION=1.12.16
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -255,12 +254,6 @@ autoSnapshot:0
 # restartEngine is 0 or empty. The page is downloaded, the IPNS name of this node is set to its CID
 # and this value is cleared again.
 mirrorURL:
-
-# IPNS name (peer ID or DNSLink domain) to mirror via this node's gateway. When set, it is resolved once
-# after the daemon has started (not at an update restart, and only when the mirror may run) and
-# mirrorURL is set to http://localhost:8080/ipfs/<resolved CID>, overwriting mirrorURL.
-# It stays set, so the mirror runs again at every start; empty it to stop that.
-mirrorIPNS:
 
 # limits of that mirror (empty: the default; 0: no limit)
 # maximum link depth from the given address
@@ -1568,58 +1561,13 @@ path_enc() {
 }
 pdec() { printf '%b' "${1//%/\\x}"; }          # %XX -> Zeichen
 
-# Einstiegsseiten, die nur weiterleiten (Import: location.href = "/ipfs/<CID>/index.html"; Spiegelung:
-# location.replace("site/..."), relativ), bis zu 5 Stufen verfolgen. $1 = /ipfs/<CID>[/pfad]; Ausgabe: Endpfad
-# (unverändert $1, wenn es keine Weiterleitung gibt). Jede Stufe wird mit "ipfs resolve" auf Existenz geprüft.
-follow_redirect() {
-	local cur=$1 i f body tgt new
-	for i in 1 2 3 4 5; do
-		case $cur in *.html|*.htm) f=$cur ;; *) f="${cur%/}/index.html" ;; esac
-		body=$(timeout 120 "$IPFS" cat "$f" 2>/dev/null | head -c 2049)
-		[ -n "$body" ] && [ "${#body}" -le 2048 ] || break                       # nur kleine Weiterleitungsseiten
-		tgt=$(printf '%s' "$body" | grep -oE 'location\.(href *!?= *|replace\()"[^"]+"' | head -n1 | sed -E 's/^[^"]*"//; s/"$//')
-		[ -n "$tgt" ] || break
-		tgt=$(printf '%s' "$tgt" | sed -E 's#^https?://[^/]+##')
-		if [[ $tgt == /ipfs/* ]]; then new=$tgt
-		elif [[ $tgt != /* && $tgt != *://* && $tgt != *..* ]]; then new="${f%/*}/$tgt"
-		else break; fi
-		new=${new%%#*}; new=${new%%\?*}
-		valid_cid "$(printf '%s' "${new#/ipfs/}" | cut -d/ -f1)" || break
-		timeout 120 "$IPFS" resolve -r "$new" >/dev/null 2>&1 || break
-		[ "$new" != "$cur" ] || break
-		cur=$new
-	done
-	printf '%s' "$cur"
-}
-
 job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) -> IPNS dieses Knotens auf die ermittelte CID
-	pend="$RUN/mirror.ipns.pending"
-	[ -f "$pend" ] || [ -n "$(cfgv mirrorURL)" ] || exit 0
+	[ -n "$(cfgv mirrorURL)" ] || exit 0
 	[ -e "$F_START" ] || exit 0                                              # Automatik muss aus sein (START-Datei vorhanden)
 	re=$(cfgv restartEngine); { [ -z "$re" ] || [ "$re" = 0 ]; } || exit 0   # restartEngine 0 oder leer
 	fail="$RUN/mirror.fail"
 	[ -f "$fail" ] && [ -z "$(find "$fail" -mmin +60 -print)" ] && exit 0    # nach einem Fehlschlag 60 Minuten Pause
 	rm -f "$fail"
-	# mirrorIPNS (seit dem Start des Daemons vorgemerkt): IPNS auflösen -> mirrorURL = http://localhost:8080/ipfs/<CID>
-	if [ -f "$pend" ]; then
-		mi=$(cfgv mirrorIPNS)
-		if [ -z "$mi" ]; then rm -f "$pend"
-		else
-			r=$(timeout 300 "$IPFS" name resolve "$mi" 2>/dev/null | head -n1 | tr -d '[:space:]')
-			rest=${r#/ipfs/}; rcid=${rest%%/*}
-			if [[ $r == /ipfs/* ]] && valid_cid "$rcid"; then
-				# Zeigt der Name auf eine reine Weiterleitungsseite (Import: index.html -> /ipfs/<CID>/index.html, derselbe Wert
-				# wie in lastId.txt), ist deren Ziel der Einstieg
-				final=$(follow_redirect "$r")
-				if [ "$final" != "$r" ]; then log "Einstiegsseite von $mi leitet weiter auf $final"; rest=${final#/ipfs/}; fi
-				set_conf mirrorURL "http://localhost:8080/ipfs/$rest" && rm -f "$pend"
-				log "mirrorIPNS $mi aufgelöst -> mirrorURL http://localhost:8080/ipfs/$rest"
-			else
-				log "mirrorIPNS $mi lässt sich nicht auflösen (Daemon online? Antwort: ${r:0:60}) - neuer Versuch in 60 Minuten"
-				touch "$fail"; exit 1
-			fi
-		fi
-	fi
 	url=$(cfgv mirrorURL)
 	[ -n "$url" ] || exit 0
 	re_hp='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
@@ -1658,10 +1606,23 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	if [[ $gp =~ ^/(ipfs|ipns)/[^/?]+ ]]; then
 		cutn=1; base=""; log "Gateway-Adresse: Spiegelung beginnt im Ordner <$(printf '%s' "${gp#/*/}" | cut -d/ -f1)>/ (--cut-dirs=1, ohne site/)"
 	fi
+	# localhost -> 127.0.0.1: der Gateway leitet "localhost" auf eine Subdomain (<CID>.ipfs.localhost) um. wget folgt dem nicht
+	# (anderer Host, kein Rekursieren, Name oft nicht auflösbar). job_snapshot nutzt aus demselben Grund 127.0.0.1.
+	wurl=$url; hostport=${url#*://}; hostport=${hostport%%/*}; hn=${hostport%%:*}
+	if [ "$hn" = localhost ] || [[ $hn == *.localhost ]]; then
+		wurl="${url%%://*}://127.0.0.1${hostport#"$hn"}${url#*://"$hostport"}"
+		log "Adresse für wget: $wurl (statt $hn, weil der Gateway $hn auf eine Subdomain umleitet)"
+	fi
 	"${tmo[@]}" wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
 		-m --convert-links --page-requisites -nH --cut-dirs="$cutn" --level="$([ "$lvl" -gt 0 ] && echo "$lvl" || echo inf)" \
-		--quota="$([ "$gb" -gt 0 ] && echo "${gb}g" || echo inf)" -P "$work${base:+/$base}" "$url" >> "$LOGDIR/mirror_wget.log" 2>&1
-	[ $? -eq 124 ] && log "Zeitlimit von $hrs h erreicht - die bis dahin geladenen Daten werden veröffentlicht"
+		--quota="$([ "$gb" -gt 0 ] && echo "${gb}g" || echo inf)" -P "$work${base:+/$base}" "$wurl" >> "$LOGDIR/mirror_wget.log" 2>&1
+	rc=$?
+	[ "$rc" -eq 124 ] && log "Zeitlimit von $hrs h erreicht - die bis dahin geladenen Daten werden veröffentlicht"
+	nfiles=$(find "$work${base:+/$base}" -type f 2>/dev/null | wc -l); kb=$(du -sk "$work${base:+/$base}" 2>/dev/null | cut -f1)
+	log "wget beendet (rc=$rc): $nfiles Datei(en), ${kb:-0} KB"
+	if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+		log "wget-Meldungen (Ende von mirror_wget.log): $(tail -n 3 "$LOGDIR/mirror_wget.log" 2>/dev/null | tr '\n' '|' | cut -c1-300)"
+	fi
 	if [ -z "$(find "$work${base:+/$base}" -type f -print -quit 2>/dev/null)" ]; then
 		log "Spiegelung fehlgeschlagen: nichts geladen von $url (siehe mirror_wget.log)"; touch "$fail"; exit 1
 	fi
@@ -2530,19 +2491,6 @@ mixer_apply() {
 	"${pre[@]}" amixer "${a[@]}" -q sset "$ctl" "${vol}%" >/dev/null 2>&1 || { log "Mixer: amixer sset $ctl ${vol}% fehlgeschlagen"; return 3; }
 }
 
-# mirrorIPNS gesetzt -> Auflösung vormerken (beim Start des Daemons aufgerufen). Aufgelöst wird erst in job_mirror,
-# weil der ipfs-Daemon beim Start noch nicht läuft.
-mirror_from_ipns() {
-	local mi; mi=$(cfgv mirrorIPNS)
-	rm -f "$RUN/mirror.ipns.pending"
-	[ -n "$mi" ] || return 0
-	if valid_peer "$mi" || { [[ $mi =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && [[ $mi != *..* ]]; }; then
-		touch "$RUN/mirror.ipns.pending" && log "mirrorIPNS $mi: wird aufgelöst, sobald die Spiegelung laufen darf"
-	else
-		log "mirrorIPNS ungültig (erlaubt: Peer-ID oder Domain) - wird ignoriert: ${mi:0:60}"
-	fi
-}
-
 # Schlüssel in der ripfs.conf setzen (ersetzen oder anhängen)
 set_conf() {   # $1 = Schlüssel, $2 = Wert
 	[[ $1 =~ ^[A-Za-z0-9_]+$ ]] || return 1
@@ -2720,7 +2668,6 @@ boot_init() {
 	find "$MUSIC/data/" -mmin +15 -empty -delete 2>/dev/null
 	fix_perms "$MUSIC"
 	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
-	mirror_from_ipns                              # nur beim echten Start des Daemons
 	fi
 	"$IPFS" init >/dev/null 2>&1
 	if cfg gatewayLAN 1; then "$IPFS" config Addresses.Gateway /ip4/0.0.0.0/tcp/8080 >/dev/null 2>&1
