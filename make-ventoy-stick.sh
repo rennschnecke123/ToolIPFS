@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# make-ventoy-stick.sh – erzeugt EINEN bootfähigen Ventoy-Stick mit Linux Mint (Standard 22.3),
+# make-ventoy-stick.sh – erzeugt EINEN bootfähigen Ventoy-Stick mit Linux Mint (Standard 19.3),
 # 80 % persistentem Speicher und vorinstalliertem ripfsd-System.
 #
 # Was passiert:
@@ -11,12 +11,12 @@
 #      (Tor, ipfs, songrec, alle Programme, Samba-Freigabe ToolIPFS, Cronjob, ipfs-init) und danach ripfsd.sh
 #
 # Nutzung: ./make-ventoy-stick.sh [/dev/sdX]
-#   Optional: MINT_VERSION=22.3 EDITION=cinnamon|mate|xfce  (Standard: 22.3 / cinnamon)
+#   Optional: MINT_VERSION=22.3 EDITION=cinnamon|mate|xfce  (Standard: 19.3 / cinnamon)
 # Alle benötigten Dateien stecken in diesem Script (Archiv am Ende der Datei).
 set -euo pipefail
 
 EDITION="${EDITION:-cinnamon}"          # cinnamon | mate | xfce
-MINT_VERSION="${MINT_VERSION:-22.3}"    # neueste stabile Version (Stand Dez. 2026); z. B. 19.3 für das alte Mint
+MINT_VERSION="${MINT_VERSION:-19.3}"    # Standard 19.3; z. B. 22.3 für das aktuelle Mint
 ISO="linuxmint-${MINT_VERSION}-${EDITION}-64bit.iso"
 PERSIST_PERCENT=80
 WORKDIR="$PWD"
