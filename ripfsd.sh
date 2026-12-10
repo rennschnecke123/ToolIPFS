@@ -11,7 +11,8 @@
 #   ripfsd.sh symbolizer <von> <nach> [modus] [timeout]
 #   ripfsd.sh mergemp4 [dateien...]
 #   ripfsd.sh monochrome           mp4 im aktuellen Ordner -> monochrom
-#   ripfsd.sh web2ipfs <site> [--silent] [--mirror]
+#   ripfsd.sh web2ipfs <url|site> [--silent] [--mirror]   Webseite spiegeln (Grenzen: mirrorLevel/MaxGB/MaxHours);
+#                                  --mirror: IPNS dieses Knotens, /tmp/lastId.txt und ipfs-urls-local.html aktualisieren
 #   ripfsd.sh job <funktionsname>  einen Job einmal ausführen (Test)
 #   ripfsd.sh rebuild              (backup2ipfs) Dateien aus ./ipfs-urls.txt per ipfs get holen
 #   ripfsd.sh move                 (backup2ipfs) ~/.ipfs/music/.import in IPFS ablegen + Website bauen
@@ -43,7 +44,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.16
+RIPFSD_VERSION=1.12.17
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -251,8 +252,8 @@ autoSnapshot:0
 # one-time mirror of a website into ipfs (http/https URL; without protocol https, then http is tried).
 # The exact address is the entry point of the IPNS name. It runs when this value is not empty,
 # the automation is stopped (file ipfs-urls.delete-this-file-2-START-AUTOMATION exists) and
-# restartEngine is 0 or empty. The page is downloaded, the IPNS name of this node is set to its CID
-# and this value is cleared again.
+# restartEngine is 0 or empty. The page is mirrored with "ripfsd.sh web2ipfs <url> --mirror": the IPNS name
+# of this node is set to its CID, /tmp/lastId.txt and ipfs-urls-local.html are updated and this value is cleared.
 mirrorURL:
 
 # limits of that mirror (empty: the default; 0: no limit)
@@ -979,37 +980,120 @@ makeMonochromMP4() (
 	done
 )
 
-# ---- web2ipfs (TLS-Prüfung an, eigener IPNS-Schlüssel, validierte Eingabe) ----
+# ---- web2ipfs: Webseite spiegeln und in IPFS ablegen ----
+#   web2ipfs <url|site> [--silent] [--mirror]
+#   Ohne Protokoll wird erst https, dann http versucht. Grenzen aus ripfs.conf: mirrorLevel, mirrorMaxGB, mirrorMaxHours
+#   (leer = Standard 10 / 10 / 5, 0 = unbegrenzt). --silent: wget-Ausgabe nicht anzeigen (steht in logs/mirror_wget.log).
+#   --mirror: veröffentlicht die CID unter dem IPNS-Namen dieses Knotens und aktualisiert /tmp/lastId.txt sowie
+#   ipfs-urls-local.html. Rückgabe 0 = ok, 1 = Fehler.
 web2ipfs() (
-	SITE=${1:-}; MODE=${2:-}; MIRROR=${3:-}
-	SITE=$(printf '%s' "$SITE" | sed -E 's#^https?://##I' | cut -d'/' -f1)
-	if ! [[ $SITE =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]+)?$ ]] || [[ $SITE == *..* ]]; then
-		echo "ungültige Domain: '$SITE'" >&2; exit 1
+	url=${1:-}; shift 2>/dev/null; silent=0; mirror=0
+	for a in "$@"; do case $a in --silent) silent=1 ;; --mirror) mirror=1 ;; esac; done
+	[ -n "$url" ] || { echo "Aufruf: ripfsd.sh web2ipfs <url|site> [--silent] [--mirror]" >&2; exit 1; }
+	mkdir -p "$MUSIC" "$LOGDIR" "$RUN"
+	re_hp='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
+	# ohne Protokoll: erst https, dann http ausprobieren
+	if ! [[ $url == *://* ]]; then
+		hp=${url#//}
+		if ! [[ $hp =~ $re_hp ]] || [[ $hp == *..* ]]; then log "Adresse ungültig: ${url:0:80}"; exit 1; fi
+		found=""
+		for proto in https http; do
+			if curl -fsSIL --max-time 30 -o /dev/null "$proto://$hp" 2>/dev/null \
+			|| curl -fsSL --max-time 30 -o /dev/null "$proto://$hp" 2>/dev/null; then found=$proto; break; fi
+		done
+		[ -n "$found" ] || { log "Adresse ohne Protokoll: weder https noch http erreichbar ($hp)"; exit 1; }
+		url="$found://$hp"
+		log "Adresse ohne Protokoll: $found erkannt -> $url"
 	fi
-	work=$(mktemp -d) || exit 1
+	re_url='^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
+	if ! [[ $url =~ $re_url ]] || [[ $url == *..* ]]; then
+		log "Keine gültige http(s)-Adresse: ${url:0:80}"; exit 1
+	fi
+	work=$(mktemp -d "$MUSIC/.mirror.XXXXXX") || exit 1
 	trap 'rm -rf "$work"' EXIT
 	cd "$work" || exit 1
-	opts=(--keep-session-cookies -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)"
-	      --save-cookies "$work/cookies.txt" -m --level=10 --convert-links)
-	[ "${WEB2IPFS_INSECURE:-0}" = 1 ] && opts+=(--no-check-certificate)
-	if [ "$MODE" = "--silent" ]; then wget "${opts[@]}" "http://$SITE" >/dev/null 2>&1
-	else wget "${opts[@]}" "http://$SITE"; fi
-	[ -d "$SITE" ] || { echo "Download fehlgeschlagen" >&2; exit 1; }
-	ID=$("$IPFS" add -r -Q -- "$SITE")
-	valid_cid "$ID" || { echo "ipfs add fehlgeschlagen" >&2; exit 1; }
-	if [ "$MIRROR" = "--mirror" ] || [ "$MODE" = "--mirror" ]; then
-		key="web2ipfs-$(printf '%s' "$SITE" | tr -c 'A-Za-z0-9' '_')"
-		"$IPFS" key list | grep -qx "$key" || "$IPFS" key gen "$key" >/dev/null
-		( timeout 600 "$IPFS" name publish --allow-offline --key="$key" "$ID" >/dev/null 2>&1 & )
+	log "Spiegelung von $url startet"
+	# gleiche wget-Schalter wie job_snapshot (ohne Host-Ordner, -nH); die Seite landet in $work/site/
+	# Grenzen aus der Config (leer/fehlt = Standard, 0 = unbegrenzt)
+	lvl=$(cfgv mirrorLevel | tr -dc '0-9'); lvl=$((10#${lvl:-10}))
+	gb=$(cfgv mirrorMaxGB | tr -dc '0-9');  gb=$((10#${gb:-10}))
+	hrs=$(cfgv mirrorMaxHours | tr -dc '0-9'); hrs=$((10#${hrs:-5}))
+	tmo=(); [ "$hrs" -gt 0 ] && tmo=(timeout "$((hrs * 3600))")
+	log "Grenzen: Ebenen $([ "$lvl" -gt 0 ] && echo "$lvl" || echo unbegrenzt), Größe $([ "$gb" -gt 0 ] && echo "$gb GB" || echo unbegrenzt), Zeit $([ "$hrs" -gt 0 ] && echo "$hrs h" || echo unbegrenzt)"
+	# Gateway-Adresse (/ipfs/<CID>/... bzw. /ipns/<Name>/...): nur "ipfs"/"ipns" entfällt (--cut-dirs=1). Die Spiegelung beginnt
+	# im Ordner <CID>/ direkt in $work (ohne site/); Links auf andere CIDs (/ipfs/<andere CID>/...) liegen daneben, wie im Gateway.
+	# Alle anderen Adressen landen in $work/site/.
+	cutn=0; base=site; gp=${url#*://}; gp=/${gp#*/}
+	if [[ $gp =~ ^/(ipfs|ipns)/[^/?]+ ]]; then
+		cutn=1; base=""; log "Gateway-Adresse: Spiegelung beginnt im Ordner <$(printf '%s' "${gp#/*/}" | cut -d/ -f1)>/ (--cut-dirs=1, ohne site/)"
 	fi
-	mkdir -p "$RUN" "$LOGDIR"; touch "$LOGDIR/ipfs-ids.log"
-	if ! grep -qxF "$ID" "$LOGDIR/ipfs-ids.log"; then
-		echo "http://localhost:8080/ipfs/$ID https://ipfs.io/ipfs/$ID"
-		echo "$ID" >> "$LOGDIR/ipfs-ids.log"
-		echo "$ID" > /tmp/lastId.txt
+	# localhost -> 127.0.0.1: der Gateway leitet "localhost" auf eine Subdomain (<CID>.ipfs.localhost) um. wget folgt dem nicht
+	# (anderer Host, kein Rekursieren, Name oft nicht auflösbar). job_snapshot nutzt aus demselben Grund 127.0.0.1.
+	wurl=$url; hostport=${url#*://}; hostport=${hostport%%/*}; hn=${hostport%%:*}
+	if [ "$hn" = localhost ] || [[ $hn == *.localhost ]]; then
+		wurl="${url%%://*}://127.0.0.1${hostport#"$hn"}${url#*://"$hostport"}"
+		log "Adresse für wget: $wurl (statt $hn, weil der Gateway $hn auf eine Subdomain umleitet)"
+	fi
+	wopts=(-w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)"
+	       -m --convert-links --page-requisites -nH --cut-dirs="$cutn" --level="$([ "$lvl" -gt 0 ] && echo "$lvl" || echo inf)"
+	       --quota="$([ "$gb" -gt 0 ] && echo "${gb}g" || echo inf)" -P "$work${base:+/$base}")
+	[ "${WEB2IPFS_INSECURE:-0}" = 1 ] && wopts+=(--no-check-certificate)
+	if [ "$silent" = 1 ]; then "${tmo[@]}" wget "${wopts[@]}" "$wurl" >> "$LOGDIR/mirror_wget.log" 2>&1; rc=$?
+	else "${tmo[@]}" wget "${wopts[@]}" "$wurl" 2>&1 | tee -a "$LOGDIR/mirror_wget.log"; rc=${PIPESTATUS[0]}; fi
+	[ "$rc" -eq 124 ] && log "Zeitlimit von $hrs h erreicht - die bis dahin geladenen Daten werden veröffentlicht"
+	nfiles=$(find "$work${base:+/$base}" -type f 2>/dev/null | wc -l); kb=$(du -sk "$work${base:+/$base}" 2>/dev/null | cut -f1)
+	log "wget beendet (rc=$rc): $nfiles Datei(en), ${kb:-0} KB"
+	if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+		log "wget-Meldungen (Ende von mirror_wget.log): $(tail -n 3 "$LOGDIR/mirror_wget.log" 2>/dev/null | tr '\n' '|' | cut -c1-300)"
+	fi
+	if [ -z "$(find "$work${base:+/$base}" -type f -print -quit 2>/dev/null)" ]; then
+		log "Spiegelung fehlgeschlagen: nichts geladen von $url (siehe mirror_wget.log)"; exit 1
+	fi
+	# Einstiegspunkt ist die genau angegebene Adresse: index.html im Wurzelordner leitet nach <CID>/... bzw. site/... weiter
+	# (wie bei job_snapshot liegt eine index.html im Wurzelordner; die Seite selbst bleibt unverändert darunter)
+	path=${url#*://}; path=${path#"${path%%/*}"}; path=${path%%#*}          # Pfadanteil nach dem Host
+	if [ "$cutn" -gt 0 ]; then                                               # wie wget: die ersten cutn Pfadteile entfallen
+		rem=${path#/}
+		for ((i=0; i<cutn; i++)); do if [[ $rem == */* ]]; then rem=${rem#*/}; else rem=""; fi; done
+		path=${rem:+/$rem}
+	fi
+	entry=""
+	for p in "$path" "$(pdec "$path")"; do
+		if [ -z "$p" ] || [ "$p" = "/" ]; then cands=("index.html" "index.htm")
+		elif [[ $p == */ ]]; then cands=("${p#/}index.html" "${p#/}index.htm")
+		else cands=("${p#/}" "${p#/}.html" "${p#/}/index.html"); fi
+		for c in "${cands[@]}"; do [ -f "$work${base:+/$base}/$c" ] && { entry="${base:+$base/}$c"; break 2; }; done
+	done
+	if [ -n "$entry" ]; then
+		enc=$(path_enc "$entry")
+		cat > "$work/index.html" <<EOH
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>ToolIPFS</title>
+<meta http-equiv="refresh" content="0; url=$enc"><script>location.replace("$enc");</script></head>
+<body><a href="$enc">$enc</a></body></html>
+EOH
+		log "Einstiegspunkt: $entry"
 	else
-		echo "- no changes -"
+		log "Einstiegspunkt der Adresse nicht gefunden - der Wurzelordner wird veröffentlicht"
 	fi
+	cid=$("$IPFS" add -rQ "$work" 2>/dev/null | tail -n1)
+	valid_cid "$cid" || { log "Spiegelung: ipfs add fehlgeschlagen"; exit 1; }
+	# --mirror: IPNS dieses Knotens setzen; danach lastId.txt, ipfs-urls-local.html und Schutz vor der Pin-Bereinigung
+	if [ "$mirror" = 1 ]; then
+		timeout 600 "$IPFS" name publish --allow-offline "$cid" >/dev/null 2>&1 \
+			|| { log "Spiegelung: ipfs name publish fehlgeschlagen ($cid)"; exit 1; }
+		log "IPNS dieses Knotens zeigt auf $cid"
+	fi
+	touch "$LOGDIR/ipfs-ids.log"; grep -qxF "$cid" "$LOGDIR/ipfs-ids.log" || echo "$cid" >> "$LOGDIR/ipfs-ids.log"
+	echo "$cid" > /tmp/lastId.txt                                            # wie bei der Website-Veröffentlichung (job_snapshot liest sie)
+	if [ "$mirror" = 1 ]; then
+		# ipfs-urls-local.html (Weiterleitung auf die lokale Website wie in b2i_publish) zeigt jetzt auf die gespiegelte Seite
+		tgt="http://$HOSTNAME:8080/ipfs/$cid/"; [ -n "$entry" ] && tgt="${tgt}index.html"
+		printf '<html><head><script>if (window.location.href != "%s") {window.location.href = "%s";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="%s"></a></body></html>\n' "$tgt" "$tgt" "$tgt" > "$MUSIC/.ipfs-urls-local.html.tmp" \
+			&& mv -f "$MUSIC/.ipfs-urls-local.html.tmp" "$MUSIC/ipfs-urls-local.html" && log "ipfs-urls-local.html zeigt auf $tgt"
+		echo "$cid" >> "$MUSIC/.mirror.cid"                                  # gespiegelte Seiten bleiben von der Bereinigung verschont
+	fi
+	echo "http://localhost:8080/ipfs/$cid https://ipfs.io/ipfs/$cid"
 )
 
 #######################################################################
@@ -1561,7 +1645,7 @@ path_enc() {
 }
 pdec() { printf '%b' "${1//%/\\x}"; }          # %XX -> Zeichen
 
-job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) -> IPNS dieses Knotens auf die ermittelte CID
+job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) mit web2ipfs --mirror
 	[ -n "$(cfgv mirrorURL)" ] || exit 0
 	[ -e "$F_START" ] || exit 0                                              # Automatik muss aus sein (START-Datei vorhanden)
 	re=$(cfgv restartEngine); { [ -z "$re" ] || [ "$re" = 0 ]; } || exit 0   # restartEngine 0 oder leer
@@ -1570,101 +1654,12 @@ job_mirror() (         # */5: einmalige Spiegelung einer Webseite (mirrorURL) ->
 	rm -f "$fail"
 	url=$(cfgv mirrorURL)
 	[ -n "$url" ] || exit 0
-	re_hp='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
-	# ohne Protokoll: erst https, dann http ausprobieren
-	if ! [[ $url == *://* ]]; then
-		hp=${url#//}
-		if ! [[ $hp =~ $re_hp ]] || [[ $hp == *..* ]]; then log "mirrorURL ungültig: ${url:0:80}"; touch "$fail"; exit 1; fi
-		found=""
-		for proto in https http; do
-			if curl -fsSIL --max-time 30 -o /dev/null "$proto://$hp" 2>/dev/null \
-			|| curl -fsSL --max-time 30 -o /dev/null "$proto://$hp" 2>/dev/null; then found=$proto; break; fi
-		done
-		[ -n "$found" ] || { log "mirrorURL ohne Protokoll: weder https noch http erreichbar ($hp)"; touch "$fail"; exit 1; }
-		url="$found://$hp"
-		log "mirrorURL ohne Protokoll: $found erkannt -> $url"
-	fi
-	re_url='^https?://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~%/?=&+,@:-]*)?$'
-	if ! [[ $url =~ $re_url ]] || [[ $url == *..* ]]; then
-		log "mirrorURL ist keine gültige http(s)-Adresse: ${url:0:80}"; touch "$fail"; exit 1
-	fi
-	work=$(mktemp -d "$MUSIC/.mirror.XXXXXX") || exit 1
-	trap 'rm -rf "$work"' EXIT
-	cd "$work" || exit 1
-	log "Spiegelung von $url startet"
-	# gleiche wget-Schalter wie job_snapshot (ohne Host-Ordner, -nH); die Seite landet in $work/site/
-	# Grenzen aus der Config (leer/fehlt = Standard, 0 = unbegrenzt)
-	lvl=$(cfgv mirrorLevel | tr -dc '0-9'); lvl=$((10#${lvl:-10}))
-	gb=$(cfgv mirrorMaxGB | tr -dc '0-9');  gb=$((10#${gb:-10}))
-	hrs=$(cfgv mirrorMaxHours | tr -dc '0-9'); hrs=$((10#${hrs:-5}))
-	tmo=(); [ "$hrs" -gt 0 ] && tmo=(timeout "$((hrs * 3600))")
-	log "Grenzen: Ebenen $([ "$lvl" -gt 0 ] && echo "$lvl" || echo unbegrenzt), Größe $([ "$gb" -gt 0 ] && echo "$gb GB" || echo unbegrenzt), Zeit $([ "$hrs" -gt 0 ] && echo "$hrs h" || echo unbegrenzt)"
-	# Gateway-Adresse (/ipfs/<CID>/... bzw. /ipns/<Name>/...): nur "ipfs"/"ipns" entfällt (--cut-dirs=1). Die Spiegelung beginnt
-	# im Ordner <CID>/ direkt in $work (ohne site/); Links auf andere CIDs (/ipfs/<andere CID>/...) liegen daneben, wie im Gateway.
-	# Alle anderen Adressen landen in $work/site/.
-	cutn=0; base=site; gp=${url#*://}; gp=/${gp#*/}
-	if [[ $gp =~ ^/(ipfs|ipns)/[^/?]+ ]]; then
-		cutn=1; base=""; log "Gateway-Adresse: Spiegelung beginnt im Ordner <$(printf '%s' "${gp#/*/}" | cut -d/ -f1)>/ (--cut-dirs=1, ohne site/)"
-	fi
-	# localhost -> 127.0.0.1: der Gateway leitet "localhost" auf eine Subdomain (<CID>.ipfs.localhost) um. wget folgt dem nicht
-	# (anderer Host, kein Rekursieren, Name oft nicht auflösbar). job_snapshot nutzt aus demselben Grund 127.0.0.1.
-	wurl=$url; hostport=${url#*://}; hostport=${hostport%%/*}; hn=${hostport%%:*}
-	if [ "$hn" = localhost ] || [[ $hn == *.localhost ]]; then
-		wurl="${url%%://*}://127.0.0.1${hostport#"$hn"}${url#*://"$hostport"}"
-		log "Adresse für wget: $wurl (statt $hn, weil der Gateway $hn auf eine Subdomain umleitet)"
-	fi
-	"${tmo[@]}" wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
-		-m --convert-links --page-requisites -nH --cut-dirs="$cutn" --level="$([ "$lvl" -gt 0 ] && echo "$lvl" || echo inf)" \
-		--quota="$([ "$gb" -gt 0 ] && echo "${gb}g" || echo inf)" -P "$work${base:+/$base}" "$wurl" >> "$LOGDIR/mirror_wget.log" 2>&1
-	rc=$?
-	[ "$rc" -eq 124 ] && log "Zeitlimit von $hrs h erreicht - die bis dahin geladenen Daten werden veröffentlicht"
-	nfiles=$(find "$work${base:+/$base}" -type f 2>/dev/null | wc -l); kb=$(du -sk "$work${base:+/$base}" 2>/dev/null | cut -f1)
-	log "wget beendet (rc=$rc): $nfiles Datei(en), ${kb:-0} KB"
-	if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
-		log "wget-Meldungen (Ende von mirror_wget.log): $(tail -n 3 "$LOGDIR/mirror_wget.log" 2>/dev/null | tr '\n' '|' | cut -c1-300)"
-	fi
-	if [ -z "$(find "$work${base:+/$base}" -type f -print -quit 2>/dev/null)" ]; then
-		log "Spiegelung fehlgeschlagen: nichts geladen von $url (siehe mirror_wget.log)"; touch "$fail"; exit 1
-	fi
-	# Einstiegspunkt ist die genau angegebene Adresse: index.html im Wurzelordner leitet nach <CID>/... bzw. site/... weiter
-	# (wie bei job_snapshot liegt eine index.html im Wurzelordner; die Seite selbst bleibt unverändert darunter)
-	path=${url#*://}; path=${path#"${path%%/*}"}; path=${path%%#*}          # Pfadanteil nach dem Host
-	if [ "$cutn" -gt 0 ]; then                                               # wie wget: die ersten cutn Pfadteile entfallen
-		rem=${path#/}
-		for ((i=0; i<cutn; i++)); do if [[ $rem == */* ]]; then rem=${rem#*/}; else rem=""; fi; done
-		path=${rem:+/$rem}
-	fi
-	entry=""
-	for p in "$path" "$(pdec "$path")"; do
-		if [ -z "$p" ] || [ "$p" = "/" ]; then cands=("index.html" "index.htm")
-		elif [[ $p == */ ]]; then cands=("${p#/}index.html" "${p#/}index.htm")
-		else cands=("${p#/}" "${p#/}.html" "${p#/}/index.html"); fi
-		for c in "${cands[@]}"; do [ -f "$work${base:+/$base}/$c" ] && { entry="${base:+$base/}$c"; break 2; }; done
-	done
-	if [ -n "$entry" ]; then
-		enc=$(path_enc "$entry")
-		cat > "$work/index.html" <<EOH
-<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>ToolIPFS</title>
-<meta http-equiv="refresh" content="0; url=$enc"><script>location.replace("$enc");</script></head>
-<body><a href="$enc">$enc</a></body></html>
-EOH
-		log "Einstiegspunkt: $entry"
+	if web2ipfs "$url" --silent --mirror; then
+		sed -i 's|^mirrorURL:.*|mirrorURL:|' "$CONF"
+		log "Webseite gespiegelt: $url - mirrorURL geleert"
 	else
-		log "Einstiegspunkt der Adresse nicht gefunden - der Wurzelordner wird veröffentlicht"
+		touch "$fail"; log "Spiegelung von $url fehlgeschlagen - neuer Versuch in 60 Minuten"; exit 1
 	fi
-	cid=$("$IPFS" add -rQ "$work" 2>/dev/null | tail -n1)
-	valid_cid "$cid" || { log "Spiegelung: ipfs add fehlgeschlagen"; touch "$fail"; exit 1; }
-	timeout 600 "$IPFS" name publish --allow-offline "$cid" >/dev/null 2>&1 \
-		|| { log "Spiegelung: ipfs name publish fehlgeschlagen ($cid)"; touch "$fail"; exit 1; }
-	echo "$cid" > /tmp/lastId.txt                                            # wie bei der Website-Veröffentlichung (job_snapshot liest sie)
-	# ipfs-urls-local.html (Weiterleitung auf die lokale Website wie in b2i_publish) zeigt jetzt auf die gespiegelte Seite
-	tgt="http://$HOSTNAME:8080/ipfs/$cid/"; [ -n "$entry" ] && tgt="${tgt}index.html"
-	printf '<html><head><script>if (window.location.href != "%s") {window.location.href = "%s";}</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="%s"></a></body></html>\n' "$tgt" "$tgt" "$tgt" > "$MUSIC/.ipfs-urls-local.html.tmp" \
-		&& mv -f "$MUSIC/.ipfs-urls-local.html.tmp" "$MUSIC/ipfs-urls-local.html" && log "ipfs-urls-local.html zeigt auf $tgt"
-	echo "$cid" >> "$MUSIC/.mirror.cid"                                      # gespiegelte Seiten bleiben von der Bereinigung verschont
-	sed -i 's|^mirrorURL:.*|mirrorURL:|' "$CONF"
-	log "Webseite gespiegelt: $url -> $cid, IPNS gesetzt, mirrorURL geleert"
 )
 
 job_publish_id() (    # stündlich
