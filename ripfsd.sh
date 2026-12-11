@@ -44,7 +44,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.18
+RIPFSD_VERSION=1.12.19
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -1272,8 +1272,7 @@ EOF
 		local donate
 		read -r -d '' donate <<'EOD'
 <script src="https://liberapay.com/ToolIPFS/widgets/button.js"></script>
-<noscript><a href="https://liberapay.com/ToolIPFS/donate"><img alt="Donate using Liberapay" src="https://liberapay.com/assets/widgets/donate.svg"></a></noscript>
-<img src="https://img.shields.io/liberapay/patrons/ToolIPFS.svg?logo=liberapay">
+<noscript><a href="https://liberapay.com/ToolIPFS/donate"><img alt="Donate using Liberapay" src="https://img.shields.io/liberapay/patrons/ToolIPFS.svg?logo=liberapay"></a></noscript>
 EOD
 		printf '<div style="text-align: center; padding: 0 0 30px 0;">\n%s\n</div>\n' "$donate"
 		printf '</div>\n%s' "$files"
