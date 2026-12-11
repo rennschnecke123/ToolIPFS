@@ -44,7 +44,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.17
+RIPFSD_VERSION=1.12.18
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -1268,6 +1268,14 @@ EOF
 		# Fußzeile (innerhalb des Containers und unterhalb der Kacheln); Link auf das GitHub-Repository
 		local repo; repo=$(cfgv updateRepo); [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || repo=rennschnecke123/ToolIPFS
 		printf '<div style="clear: both; padding: 30px 0 20px 0; text-align: center; font-size: 12px; color: #aaaaaa;">Powered by <a href="https://github.com/%s" target="_blank" rel="noopener noreferrer" style="color: #cccccc;">ToolIPFS</a></div>\n' "$repo"
+		# Spendenknopf (Liberapay), zentriert unter "Powered by ToolIPFS"
+		local donate
+		read -r -d '' donate <<'EOD'
+<script src="https://liberapay.com/ToolIPFS/widgets/button.js"></script>
+<noscript><a href="https://liberapay.com/ToolIPFS/donate"><img alt="Donate using Liberapay" src="https://liberapay.com/assets/widgets/donate.svg"></a></noscript>
+<img src="https://img.shields.io/liberapay/patrons/ToolIPFS.svg?logo=liberapay">
+EOD
+		printf '<div style="text-align: center; padding: 0 0 30px 0;">\n%s\n</div>\n' "$donate"
 		printf '</div>\n%s' "$files"
 		[ -n "$js" ] && printf '<a href="../%s/ipfs-urls.js"></a>' "$js"
 		printf '</body></html>\n'
