@@ -45,7 +45,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.19
+RIPFSD_VERSION=1.12.20
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -92,6 +92,8 @@ archive_key() {
 	if [ -n "$g" ]; then k=$(printf '%s' "$g" | md5sum | cut -d' ' -f1); else k=$(cfgraw key); fi
 	[ -z "$k" ] && return 0
 	[[ $k =~ ^[A-Za-z0-9._-]{1,128}$ && $k != . && $k != .. ]] || return 1
+	# group gesetzt: den abgeleiteten Schlüssel auch als key in die ripfs.conf schreiben (nur bei Änderung)
+	if [ -n "$g" ] && [ "$(cfgraw key)" != "$k" ]; then set_conf key "$k" && log "key aus group abgeleitet und in ripfs.conf eingetragen: $k" >&2; fi
 	printf '%s' "$k"
 }
 
@@ -248,7 +250,7 @@ shareData:1
 key:
 
 # optional group / text phrase (primary): when set, key is the md5 of exactly this text
-# (without line break) and the key above is ignored
+# (without line break); the key above is overwritten with it in this file
 group:
 
 # sync friends daily (0:no, 1:yes)
@@ -2701,6 +2703,7 @@ boot_init() {
 	find "$MUSIC/data/" -mmin +15 -empty -delete 2>/dev/null
 	fix_perms "$MUSIC"
 	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
+	archive_key >/dev/null 2>&1                   # group gesetzt -> key sofort in die ripfs.conf eintragen
 	fi
 	"$IPFS" init >/dev/null 2>&1
 	if cfg gatewayLAN 1; then "$IPFS" config Addresses.Gateway /ip4/0.0.0.0/tcp/8080 >/dev/null 2>&1
