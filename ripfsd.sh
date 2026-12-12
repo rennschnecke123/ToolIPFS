@@ -45,7 +45,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.20
+RIPFSD_VERSION=1.12.21
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -199,6 +199,13 @@ unknownKeepDays:3
 
 # create an mp3 sampler from random songs (0:no, 1:yes)
 createMp3Sampler:0
+
+# during the import: create an mp3 from every imported mp4 (0:no, 1:yes)
+convertMp4ToMp3:0
+
+# during the import: combine the picture slideshow (show-*.mp4) with the mp3 files into output-show.mp4,
+# i.e. put sound to the pictures (0:no, 1:yes)
+makeOutputShow:0
 
 # CID of toolipfs.png (cover of the sampler); fetched from ipfs when
 # ~/.ipfs/music/toolipfs.png is missing (empty value: never fetch)
@@ -2283,9 +2290,11 @@ job_import_prepare() ( # jede Minute
 	touch ipfs-urls.txt
 	norm_urls < ipfs-urls.txt | sort -u > .ipfs-urls.txt.tmp && mv .ipfs-urls.txt.tmp ipfs-urls.txt
 	if b2i_rebuild; then flatten_into "$target" "$MUSIC/.import"; fi
-	find "$MUSIC/.import/" -type f -iname '*.mp4' -not -iname 'show*' -print0 | while IFS= read -r -d '' f; do
-		ffmpeg -nostdin -n -i "$f" -vn -ar 44100 -ac 2 -q:a 0 "$f.mp3"
-	done
+	if cfg convertMp4ToMp3 1; then              # optional: aus jedem importierten mp4 zusätzlich eine mp3 erzeugen
+		find "$MUSIC/.import/" -type f -iname '*.mp4' -not -iname 'show*' -print0 | while IFS= read -r -d '' f; do
+			ffmpeg -nostdin -n -i "$f" -vn -ar 44100 -ac 2 -q:a 0 "$f.mp3"
+		done
+	fi
 	touch "$MUSIC/ipfs-urls.IMPORT-GO"
 )
 
@@ -2418,7 +2427,7 @@ import_run() (          # Runner: GO -> kombinieren -> b2i_move
 	rm -f "$GO"
 	cd "$MUSIC" || exit 1
 	find "$MUSIC/.import" -name '*.part' -delete 2>/dev/null
-	combine_av
+	cfg makeOutputShow 1 && combine_av          # optional: Bilder-Slideshow + mp3 -> output-show.mp4
 	if b2i_move; then
 		rm -rf "$MUSIC/.import"
 		rm -f "$MUSIC/.import.retry"
