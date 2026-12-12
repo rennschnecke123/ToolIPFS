@@ -31,6 +31,7 @@
 #   maxFriendBytes:<n>    Größenlimit je Freund beim Sync (Standard 5 GiB)
 #   mirrorURL:<url>       einmalige Spiegelung einer Webseite -> IPNS dieses Knotens (nur bei Automatik aus und restartEngine 0/leer)
 #   mirrorLevel:10  mirrorMaxGB:10  mirrorMaxHours:5   Grenzen der Spiegelung (leer = Standard, 0 = unbegrenzt)
+#   key:<name>  group:<text>   geheimes Unterverzeichnis für das verbreitete Archiv; group (Text) hat Vorrang, key = md5(group)
 #   fetchListHiddenDirs:0 YouTube-Liste: nur sichtbare symbolische Ordner in data/ (0, Standard) oder auch reale/versteckte (1)
 #   importRetries:3       Wiederholungen für fehlgeschlagene Importe (import-failed/), 0 = keine
 #   importRetryMinutes:60 Wartezeit vor jeder Wiederholung
@@ -44,7 +45,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.21
+RIPFSD_VERSION=1.12.19
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -79,6 +80,20 @@ log() { printf '%s %s\n' "$(date '+%F %T')" "$*"; }
 # Wert eines Schlüssels aus ripfs.conf ("schluessel:wert")
 cfgv() { sed -n "s/^[[:space:]]*$1[[:space:]]*:[[:space:]]*\([^[:space:]#]*\).*/\1/p" "$CONF" 2>/dev/null | head -n1; }
 cfg()  { [ "$(cfgv "$1")" = "$2" ]; }
+
+# Rohwert eines Schlüssels (ganze Zeile nach dem Doppelpunkt, mit Leerzeichen und '#', ohne Rand-Leerzeichen)
+cfgraw() { sed -n "s/^[[:space:]]*$1[[:space:]]*:[[:space:]]*//p" "$CONF" 2>/dev/null | head -n1 | sed 's/[[:space:]]*$//'; }
+
+# Geheimes, nirgends verlinktes Unterverzeichnis für das verbreitete Archiv (archive.txt, friends.txt):
+# group gesetzt -> key = md5 des Textes (group hat Vorrang); sonst key; beides leer -> kein Unterverzeichnis.
+# Ausgabe: der Schlüssel (evtl. leer), Rückgabe 1 bei ungültigem Schlüssel (nur A-Za-z0-9._- , 1-128 Zeichen)
+archive_key() {
+	local g k; g=$(cfgraw group)
+	if [ -n "$g" ]; then k=$(printf '%s' "$g" | md5sum | cut -d' ' -f1); else k=$(cfgraw key); fi
+	[ -z "$k" ] && return 0
+	[[ $k =~ ^[A-Za-z0-9._-]{1,128}$ && $k != . && $k != .. ]] || return 1
+	printf '%s' "$k"
+}
 
 # CID aus ripfs.conf (Schlüssel $1), sonst Standard $2; Schlüssel vorhanden aber leer = deaktiviert
 conf_cid() {
@@ -226,6 +241,15 @@ shareFriends:1
 
 # share the archive data (0:no, 1:yes)
 shareData:1
+
+# optional secret sub directory (not linked anywhere) of the published site in which the archive
+# (archive.txt, friends.txt) is shared. Empty: the files are in the main directory.
+# Friends only find the archive when they use the same key. Allowed: A-Za-z0-9._- (max. 128)
+key:
+
+# optional group / text phrase (primary): when set, key is the md5 of exactly this text
+# (without line break) and the key above is ignored
+group:
 
 # sync friends daily (0:no, 1:yes)
 dailySyncFriends:1
@@ -1271,7 +1295,8 @@ EOF
 		# Spendenknopf (Liberapay), zentriert unter "Powered by ToolIPFS"
 		local donate
 		read -r -d '' donate <<'EOD'
-<a href="https://liberapay.com/ToolIPFS/donate" target="_blank"><img alt="Donate using Liberapay" src="https://img.shields.io/liberapay/patrons/ToolIPFS.svg?logo=liberapay"</a>
+<script src="https://liberapay.com/ToolIPFS/widgets/button.js"></script>
+<noscript><a href="https://liberapay.com/ToolIPFS/donate"><img alt="Donate using Liberapay" src="https://liberapay.com/assets/widgets/donate.svg"></a></noscript>
 EOD
 		printf '<div style="text-align: center; padding: 0 0 30px 0;">\n%s\n</div>\n' "$donate"
 		printf '</div>\n%s' "$files"
@@ -1287,9 +1312,14 @@ EOD
 		| sed "s#\[M3U\]#$m3uMp4/ipfs-urls.video.m3u#g" > "$work/media/index-v.html"
 
 	if [ "$(cfgv handleFriendsData)" != 3 ] && cfg shareData 1; then
-		archive=$("$IPFS" add -rQ data-archive-online/ 2>/dev/null | tail -n1)
-		[ -n "$archive" ] && echo "$archive" > "$work/media/archive.txt"
-		cfg shareFriends 1 && cp friends.txt "$work/media/" 2>/dev/null
+		if akey=$(archive_key); then
+			archive=$("$IPFS" add -rQ data-archive-online/ 2>/dev/null | tail -n1)
+			kd="$work/media${akey:+/$akey}"; mkdir -p "$kd"                 # mit key: nirgends verlinktes Unterverzeichnis
+			[ -n "$archive" ] && echo "$archive" > "$kd/archive.txt"
+			cfg shareFriends 1 && cp friends.txt "$kd/" 2>/dev/null
+		else
+			log "publish: key/group ungültig (erlaubt: A-Za-z0-9._- , max. 128 Zeichen) - das Archiv wird nicht verbreitet"
+		fi
 	fi
 	ipns=$("$IPFS" add -rQ "$work/media/" 2>/dev/null | tail -n1)
 	valid_cid "$ipns" || { log "publish: ipfs add der Website fehlgeschlagen"; return 1; }
@@ -1897,6 +1927,8 @@ job_friends() (       # */15 (4.sh): Fremddaten werden validiert, begrenzt und n
 	FA="$MUSIC/friends-archive"
 	[ "$(find "$FA" -type f 2>/dev/null | wc -l)" -eq 0 ] && [ "$(wc -l < "$MUSIC/friends.txt" 2>/dev/null || echo 0)" -gt 0 ] || exit 0
 	maxb=$(cfgv maxFriendBytes | tr -dc '0-9'); maxb=$((10#${maxb:-5368709120}))   # 0 = kein Limit
+	akey=$(archive_key) || { log "friends: key/group ungültig - Abbruch"; exit 1; }
+	kp=${akey:+/$akey}                                                           # Unterverzeichnis des Archivs beim Freund
 	tmp=$(mktemp -d) || exit 1
 	trap 'rm -rf "$tmp"' EXIT
 	find "$FA" -type l -delete; find "$FA" -mindepth 1 -empty -delete
@@ -1909,8 +1941,8 @@ job_friends() (       # */15 (4.sh): Fremddaten werden validiert, begrenzt und n
 		cid=$(cut -d'/' -f3 "$tmp/index.html" | grep -E "$CID_RE" | head -n1)
 		valid_cid "$cid" || continue
 		echo "$cid"
-		timeout 600 "$IPFS" get -o "$tmp/archive.txt" "$cid/archive.txt" >/dev/null 2>&1 || continue
-		timeout 600 "$IPFS" get -o "$tmp/ff.part" "$cid/friends.txt" >/dev/null 2>&1 && cat "$tmp/ff.part" >> "$tmp/ff"
+		timeout 600 "$IPFS" get -o "$tmp/archive.txt" "$cid$kp/archive.txt" >/dev/null 2>&1 || continue
+		timeout 600 "$IPFS" get -o "$tmp/ff.part" "$cid$kp/friends.txt" >/dev/null 2>&1 && cat "$tmp/ff.part" >> "$tmp/ff"
 		out=$(head -n1 "$tmp/archive.txt" | tr -d '[:space:]')
 		valid_cid "$out" || { log "archive.txt von $friend enthält keine gültige CID"; continue; }
 		if [ "$maxb" -gt 0 ]; then
