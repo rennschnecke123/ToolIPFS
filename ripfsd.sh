@@ -45,7 +45,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.21
+RIPFSD_VERSION=1.12.22
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -2701,6 +2701,8 @@ boot_init() {
 		rm -rf "$MUSIC/.import"
 	fi
 	rm -rf "$MUSIC/.DVDs"; rm -f "$MUSIC/.import.retry"
+	# übrig gebliebene Arbeitsordner der Spiegelung (.mirror.XXXXXX) löschen; die Datei .mirror.cid bleibt
+	find "$MUSIC" -maxdepth 1 -type d -name '.mirror.*' -exec rm -rf {} + 2>/dev/null
 	migrate_urls
 	rm -f "$MUSIC/ipfsAddress.txt" "$SEARCH" "$MUSIC/ipfs-urls.txt" "$MUSIC"/ipfs-urls.IMPORT-* "$MUSIC/ipfs-urls-pic.png" \
 	      "$MUSIC/ipfs-urls.EXPORT-RUNNING" "$MUSIC/DVD-IMPORT.RUNNING" "$MUSIC/CD-IMPORT.RUNNING" "$MUSIC/YT-DL-RUNNING" \
