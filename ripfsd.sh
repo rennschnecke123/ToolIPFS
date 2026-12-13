@@ -45,7 +45,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.23
+RIPFSD_VERSION=1.12.24
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -71,6 +71,10 @@ F_ROT_DATA="$MUSIC/ipfs-urls.delete-this-file-to-rotate-data"
 F_SNAP="$MUSIC/ipfs-urls.delete-this-file-2-make-server-snapshot"
 SEARCH="$MUSIC/ipfs-urls-import-searchlist.txt"
 LIST="$MUSIC/ipfs-urls-list.txt"
+FR="$MUSIC/friends"                          # alles zu Freunden: friends.txt, archive/ (früher friends-archive), global/ (früher global-archive)
+FR_LIST="$FR/friends.txt"
+FR_ARCH="$FR/archive"
+FR_GLOBAL="$FR/global"
 
 #######################################################################
 # Hilfsfunktionen
@@ -401,10 +405,10 @@ declare -A JOB_DIRS=(
 	[slices]="$MUSIC/10s-slices"
 	[concat_mp4]="$MUSIC/concat-mp4"
 	[data2web]="$MUSIC/data2web"
-	[friends]="$MUSIC/friends-archive:$MUSIC/global-archive:$MUSIC/import:$MUSIC/export:$MUSIC/data-archive-online:$MUSIC/friends.txt"
-	[friends_reset]="$MUSIC/friends-archive"
-	[autofriends]="$MUSIC/friends.txt"
-	[random_friends]="$MUSIC/friends.txt"
+	[friends]="$FR:$MUSIC/import:$MUSIC/export:$MUSIC/data-archive-online"
+	[friends_reset]="$FR_ARCH"
+	[autofriends]="$FR"
+	[random_friends]="$FR"
 	[create_all]="$MUSIC/import"
 	[monochrome]="$MUSIC/mp4-to-monochrome"
 	[convert_3d]="$MUSIC/convert-2-3d"
@@ -1324,7 +1328,7 @@ EOD
 			archive=$("$IPFS" add -rQ data-archive-online/ 2>/dev/null | tail -n1)
 			kd="$work/media${akey:+/$akey}"; mkdir -p "$kd"                 # mit key: nirgends verlinktes Unterverzeichnis
 			[ -n "$archive" ] && echo "$archive" > "$kd/archive.txt"
-			cfg shareFriends 1 && cp friends.txt "$kd/" 2>/dev/null
+			cfg shareFriends 1 && cp "$FR_LIST" "$kd/" 2>/dev/null
 		else
 			log "publish: key/group ungültig (erlaubt: A-Za-z0-9._- , max. 128 Zeichen) - das Archiv wird nicht verbreitet"
 		fi
@@ -1585,21 +1589,21 @@ job_duckdns() (       # */15
 )
 
 job_autofriends() (   # */5
-	[ -e "$MUSIC/friends.txt" ] && exit 0
-	touch "$MUSIC/friends.txt"
+	[ -e "$FR_LIST" ] && exit 0
+	mkdir -p "$FR"; touch "$FR_LIST"
 	me=$(cat "$MUSIC/ripfs-id.txt" 2>/dev/null)
 	"$IPFS" pin ls -t recursive -q 2>/dev/null | tail -n 100 \
 	| while read -r p; do
 		valid_cid "$p" || continue
 		timeout 120 "$IPFS" routing findprovs "$p" 2>/dev/null || timeout 120 "$IPFS" dht findprovs "$p" 2>/dev/null
 	done | grep -E "$PEER_RE" \
-	| { if [ -n "$me" ]; then grep -vxF "$me"; else cat; fi; } | sort -u >> "$MUSIC/friends.txt"
+	| { if [ -n "$me" ]; then grep -vxF "$me"; else cat; fi; } | sort -u >> "$FR_LIST"
 )
 
 job_chmod() (         # jede Minute
 	[ -e "$MUSIC/chmod.txt" ] && exit 0
 	touch "$MUSIC/chmod.txt"
-	find "$MUSIC" -mindepth 2 -empty -delete
+	find "$MUSIC" -mindepth 2 -empty -not -path "$FR/*" -delete
 	fix_perms "$MUSIC"
 )
 
@@ -1813,9 +1817,9 @@ job_space() (         # */5 (3.sh): Pin-Bereinigung mit Sicherungen
 			done
 			rm -f "$KEEP"
 			# Freundes-Archiv nur zum Löschen übergeben, wenn es Dateien enthält; sonst direkt Speicher freigeben
-			if cfg cleanFriendsData 1 && [ -n "$(find "$MUSIC/friends-archive" -type f -print -quit 2>/dev/null)" ]; then
+			if cfg cleanFriendsData 1 && [ -n "$(find "$FR_ARCH" -type f -print -quit 2>/dev/null)" ]; then
 				mkdir -p "$MUSIC/delete-from-ipfs"
-				mv -- "$MUSIC/friends-archive" "$MUSIC/delete-from-ipfs/friends-archive.$(date +%s)" && mkdir -p "$MUSIC/friends-archive"
+				mv -- "$FR_ARCH" "$MUSIC/delete-from-ipfs/friends-archive.$(date +%s)" && mkdir -p "$FR_ARCH"
 			else
 				"$IPFS" repo gc
 			fi
@@ -1932,13 +1936,14 @@ job_data2web() (      # stündlich
 )
 
 job_friends() (       # */15 (4.sh): Fremddaten werden validiert, begrenzt und nicht als 777 abgelegt
-	FA="$MUSIC/friends-archive"
-	[ "$(find "$FA" -type f 2>/dev/null | wc -l)" -eq 0 ] && [ "$(wc -l < "$MUSIC/friends.txt" 2>/dev/null || echo 0)" -gt 0 ] || exit 0
+	FA="$FR_ARCH"
+	[ "$(find "$FA" -type f 2>/dev/null | wc -l)" -eq 0 ] && [ "$(wc -l < "$FR_LIST" 2>/dev/null || echo 0)" -gt 0 ] || exit 0
 	maxb=$(cfgv maxFriendBytes | tr -dc '0-9'); maxb=$((10#${maxb:-5368709120}))   # 0 = kein Limit
 	akey=$(archive_key) || { log "friends: key/group ungültig - Abbruch"; exit 1; }
 	kp=${akey:+/$akey}                                                           # Unterverzeichnis des Archivs beim Freund
 	tmp=$(mktemp -d) || exit 1
 	trap 'rm -rf "$tmp"' EXIT
+	mkdir -p "$FR_GLOBAL"
 	find "$FA" -type l -delete; find "$FA" -mindepth 1 -empty -delete
 	: > "$tmp/ff"
 	while IFS= read -r friend; do
@@ -1961,14 +1966,14 @@ job_friends() (       # */15 (4.sh): Fremddaten werden validiert, begrenzt und n
 		fi
 		mkdir -p "$FA/$friend"
 		timeout 600 "$IPFS" get -o "$FA/$friend/" "$out"
-		rsync -rt --size-only --ignore-existing --safe-links "$FA/$friend/" "$MUSIC/global-archive/"
-	done < "$MUSIC/friends.txt"
+		rsync -rt --size-only --ignore-existing --safe-links "$FA/$friend/" "$FR_GLOBAL/"
+	done < "$FR_LIST"
 	fix_perms "$FA"
 	if cfg shareFriends 1; then
 		me=$(cat "$MUSIC/ripfs-id.txt" 2>/dev/null)
-		cat "$tmp/ff" "$MUSIC/friends.txt" | grep -E "$PEER_RE" | sort -u \
+		cat "$tmp/ff" "$FR_LIST" | grep -E "$PEER_RE" | sort -u \
 			| { if valid_peer "$me"; then grep -vxF "$me"; else cat; fi; } > "$tmp/friends.new"
-		[ -s "$tmp/friends.new" ] && cp "$tmp/friends.new" "$MUSIC/friends.txt"
+		[ -s "$tmp/friends.new" ] && cp "$tmp/friends.new" "$FR_LIST"
 	fi
 	case "$(cfgv handleFriendsData)" in
 		1) dest="$MUSIC/import/" ;;
@@ -1976,16 +1981,16 @@ job_friends() (       # */15 (4.sh): Fremddaten werden validiert, begrenzt und n
 		3) dest="$MUSIC/data-archive-online/" ;;
 		*) dest="" ;;
 	esac
-	[ -n "$dest" ] && find "$MUSIC/global-archive" -mindepth 1 -maxdepth 1 -exec mv -n {} "$dest" \;
+	[ -n "$dest" ] && find "$FR_GLOBAL" -mindepth 1 -maxdepth 1 -exec mv -n {} "$dest" \;
 )
 
 job_friends_reset() ( # jede Minute ("manual syn of friends")
 	[ -e "$MUSIC/friends-synced" ] && exit 0
 	touch "$MUSIC/friends-synced"
-	rm -rf "$MUSIC/friends-archive"; mkdir -p "$MUSIC/friends-archive"
+	rm -rf "$FR_ARCH"; mkdir -p "$FR_ARCH"
 )
 job_daily_sync()    ( cfg dailySyncFriends 1 && rm -f "$MUSIC/friends-synced" )
-job_random_friends() ( cfg randomFriends 1 && [ "$(wc -l < "$MUSIC/friends.txt" 2>/dev/null || echo 0)" -eq 0 ] && rm -f "$MUSIC/friends.txt" )
+job_random_friends() ( cfg randomFriends 1 && [ "$(wc -l < "$FR_LIST" 2>/dev/null || echo 0)" -eq 0 ] && rm -f "$FR_LIST" )
 
 job_create_all() (    # jede Minute
 	cfg createMp3Sampler 1 || exit 0
@@ -2685,15 +2690,27 @@ boot_init() {
 			mv -n "$MUSIC/mp3-unerkannt" "$MUSIC/mp3-unknown"
 		fi
 	fi
+	# Umzug in den Ordner friends/: friends.txt, friends-archive -> friends/archive, global-archive -> friends/global
+	mkdir -p "$FR"
+	if [ -e "$MUSIC/friends.txt" ]; then
+		if [ -e "$FR_LIST" ]; then cat "$MUSIC/friends.txt" >> "$FR_LIST" && rm -f "$MUSIC/friends.txt"
+		else mv -n -- "$MUSIC/friends.txt" "$FR_LIST"; fi
+	fi
+	for pair in "friends-archive:$FR_ARCH" "global-archive:$FR_GLOBAL"; do
+		old="$MUSIC/${pair%%:*}"; new=${pair#*:}
+		[ -d "$old" ] || continue
+		if [ -e "$new" ]; then find "$old" -mindepth 1 -maxdepth 1 -exec mv -n {} "$new/" \; && rmdir "$old" 2>/dev/null
+		else mv -n -- "$old" "$new"; fi
+	done
 	for d in mp4-to-monochrome mp4-to-jpg data2web concat-mp4 convert-2-mp3 convert-2-mp4 convert-2-3d convert-2-x265 \
-	         data friends-archive global-archive data-archive-offline CAM CDs DVDs mp3-in mp3-out mp3-unknown import export exported \
+	         data friends friends/archive friends/global data-archive-offline CAM CDs DVDs mp3-in mp3-out mp3-unknown import export exported \
 	         snapshot snapshot-import randomPlay delete-from-ipfs 10s-slices clean-filenames files2dir import-failed data-backups trash logs \
 	         ipfs-urls.nosync; do
 		mkdir -p "$MUSIC/$d"
 	done
-	touch "$MUSIC/friends.txt" "$MUSIC/my.txt"
+	touch "$FR_LIST" "$MUSIC/my.txt"
 	if [ "${RIPFSD_RESTART:-0}" != 1 ]; then      # nur beim echten Boot, nicht beim Update-Neustart
-	rm -rf "$MUSIC/friends-archive"; mkdir -p "$MUSIC/friends-archive"
+	rm -rf "$FR_ARCH"; mkdir -p "$FR_ARCH"
 	if [ -n "$(find "$MUSIC/.import" -mindepth 1 -print -quit 2>/dev/null)" ]; then
 		park_failed "$MUSIC/.import" 0 && log "unvollständiger Import von vor dem Neustart nach import-failed/ gesichert"
 	else
@@ -2709,7 +2726,7 @@ boot_init() {
 	touch "$F_SNAP"
 	find "$MUSIC/data/" -type f -iname '*.mp[34]' -delete 2>/dev/null
 	find "$MUSIC" -maxdepth 1 -type f -iname '*.mp[34]' -delete
-	find "$MUSIC" -mindepth 2 -empty -delete 2>/dev/null
+	find "$MUSIC" -mindepth 2 -empty -not -path "$FR/*" -delete 2>/dev/null
 	find "$MUSIC/data/" -mmin +15 -empty -delete 2>/dev/null
 	fix_perms "$MUSIC"
 	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
