@@ -32,7 +32,7 @@
 #   mirrorURL:<url>       einmalige Spiegelung einer Webseite -> IPNS dieses Knotens (nur bei Automatik aus und restartEngine 0/leer)
 #   mirrorLevel:10  mirrorMaxGB:10  mirrorMaxHours:5   Grenzen der Spiegelung (leer = Standard, 0 = unbegrenzt)
 #   key:<name>  group:<text>   geheimes Unterverzeichnis für das verbreitete Archiv; group (Text) hat Vorrang, key = md5(group)
-#   fetchListHiddenDirs:0 YouTube-Liste: nur sichtbare symbolische Ordner in data/ (0, Standard) oder auch reale/versteckte (1)
+#   fetchListHiddenDirs:0 YouTube-Liste: nur sichtbare symbolische Ordner in data/live/ (0, Standard) oder auch reale/versteckte (1)
 #   importRetries:3       Wiederholungen für fehlgeschlagene Importe (import-failed/), 0 = keine
 #   importRetryMinutes:60 Wartezeit vor jeder Wiederholung
 #   updateInterval:<h>    Version mit GitHub vergleichen und bei neuerer Version aktualisieren:
@@ -45,7 +45,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.24
+RIPFSD_VERSION=1.12.25
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
@@ -75,6 +75,10 @@ FR="$MUSIC/friends"                          # alles zu Freunden: friends.txt, a
 FR_LIST="$FR/friends.txt"
 FR_ARCH="$FR/archive"
 FR_GLOBAL="$FR/global"
+OPT="$MUSIC/optical"                         # CDs/, DVDs/ (und .DVDs/ als Arbeitsordner)
+TOOLS="$MUSIC/tools"                         # 10s-slices, concat-mp4, convert-2-*, files2dir, mp4-to-jpg, mp4-to-monochrome
+EXP="$MUSIC/export"; X_IN="$EXP/input"; X_OUT="$EXP/output"            # früher export / exported
+DATA="$MUSIC/data"; D_LIVE="$DATA/live"; D_ONLINE="$DATA/online"; D_OFFLINE="$DATA/offline"   # früher data / data-archive-online / data-archive-offline
 
 #######################################################################
 # Hilfsfunktionen
@@ -125,6 +129,48 @@ recent()        { [ -n "$(find "$1" -type f -mmin "-$2" -print -quit 2>/dev/null
 old_exists()    { [ -n "$(find "$1" -type f -mmin "+$2" -print -quit 2>/dev/null)" ]; }   # Datei älter als N Min.
 used_pct()      { df "$HOME/.ipfs" | tail -1 | awk '{print $5}' | tr -dc '0-9'; }
 safe_name()     { printf '%s' "$1" | tr -c 'A-Za-z0-9._ -' '_' | sed 's/^\.*//'; }
+
+# Leere Dateien/Ordner ab Tiefe 2 im Musikordner löschen - außer den festen Ordnern der Struktur
+# (friends/, optical/CDs, optical/DVDs, export/input, export/output, data/live|online|offline, tools/<Werkzeugordner>)
+prune_empty() {
+	local a=(-not -path "$FR/*") d
+	for d in "$OPT/CDs" "$OPT/DVDs" "$X_IN" "$X_OUT" "$D_LIVE" "$D_ONLINE" "$D_OFFLINE"; do a+=(-not -path "$d"); done
+	for d in 10s-slices concat-mp4 convert-2-3d convert-2-mp3 convert-2-mp4 convert-2-x265 files2dir mp4-to-jpg mp4-to-monochrome; do a+=(-not -path "$TOOLS/$d"); done
+	find "$MUSIC" -mindepth 2 -empty "${a[@]}" -delete 2>/dev/null
+}
+
+# Ordner $1 nach $2 verschieben (liegt $2 schon vor: Inhalt zusammenführen, nichts überschreiben)
+mv_dir() {
+	local old=$1 new=$2
+	[ -d "$old" ] || return 0
+	mkdir -p "$(dirname "$new")"
+	log "Umzug: ${old#$MUSIC/} -> ${new#$MUSIC/}"
+	if [ -e "$new" ]; then find "$old" -mindepth 1 -maxdepth 1 -exec mv -n {} "$new/" \; && rmdir "$old" 2>/dev/null
+	else mv -n -- "$old" "$new"; fi
+}
+
+# Umzug der Ordner in die neue Struktur: optical/, tools/, export/{input,output}, data/{live,online,offline}
+migrate_layout() {
+	local n
+	mv_dir "$MUSIC/CDs" "$OPT/CDs"; mv_dir "$MUSIC/DVDs" "$OPT/DVDs"; mv_dir "$MUSIC/.DVDs" "$OPT/.DVDs"
+	for n in 10s-slices concat-mp4 convert-2-3d convert-2-mp3 convert-2-mp4 convert-2-x265 files2dir mp4-to-jpg mp4-to-monochrome; do
+		mv_dir "$MUSIC/$n" "$TOOLS/$n"
+	done
+	# export -> export/input (der alte Ordner heißt wie der neue Oberordner: über einen Zwischennamen)
+	[ -d "$MUSIC/.export.migrating" ] && [ ! -e "$X_IN" ] && { mkdir -p "$EXP"; mv -n -- "$MUSIC/.export.migrating" "$X_IN"; }
+	if [ -d "$EXP" ] && [ ! -e "$X_IN" ] && [ ! -e "$X_OUT" ]; then
+		log "Umzug: export -> export/input"
+		mv -n -- "$EXP" "$MUSIC/.export.migrating" && mkdir -p "$EXP" && mv -n -- "$MUSIC/.export.migrating" "$X_IN"
+	fi
+	mv_dir "$MUSIC/exported" "$X_OUT"
+	# data -> data/live (ebenso über einen Zwischennamen)
+	[ -d "$MUSIC/.data.migrating" ] && [ ! -e "$D_LIVE" ] && { mkdir -p "$DATA"; mv -n -- "$MUSIC/.data.migrating" "$D_LIVE"; }
+	if [ -d "$DATA" ] && [ ! -e "$D_LIVE" ] && [ ! -e "$D_ONLINE" ] && [ ! -e "$D_OFFLINE" ]; then
+		log "Umzug: data -> data/live"
+		mv -n -- "$DATA" "$MUSIC/.data.migrating" && mkdir -p "$DATA" && mv -n -- "$MUSIC/.data.migrating" "$D_LIVE"
+	fi
+	mv_dir "$MUSIC/data-archive-online" "$D_ONLINE"; mv_dir "$MUSIC/data-archive-offline" "$D_OFFLINE"
+}
 
 # Default-ripfs.conf anlegen, falls sie fehlt (bestehende Dateien werden nie angefasst)
 ensure_conf() {
@@ -393,38 +439,38 @@ fix_perms_since() {
 # Welche Ordner/Dateien ein Job verändern kann (Schlüssel = Jobname in tick/run)
 declare -A JOB_DIRS=(
 	[fill_random]="$MUSIC/randomPlay"
-	[archive]="$MUSIC/data-archive-online:$MUSIC/data"
+	[archive]="$D_ONLINE:$D_LIVE"
 	[push_list]="$LIST"
-	[files2dir]="$MUSIC/files2dir"
+	[files2dir]="$TOOLS/files2dir"
 	[publish_id]="$MUSIC/ripfs-id.txt"
 	[recognize]="$MUSIC/mp3-out:$MUSIC/mp3-unknown:$MUSIC/mp3-in"
 	[unknown_cleanup]="$MUSIC/mp3-unknown"
-	[mark_import]="$MUSIC/import:$MUSIC/data"
+	[mark_import]="$MUSIC/import:$D_LIVE"
 	[cam_import]="$MUSIC/import"
 	[clean_filenames]="$MUSIC/clean-filenames"
-	[slices]="$MUSIC/10s-slices"
-	[concat_mp4]="$MUSIC/concat-mp4"
+	[slices]="$TOOLS/10s-slices"
+	[concat_mp4]="$TOOLS/concat-mp4"
 	[data2web]="$MUSIC/data2web"
-	[friends]="$FR:$MUSIC/import:$MUSIC/export:$MUSIC/data-archive-online"
+	[friends]="$FR:$MUSIC/import:$X_IN:$D_ONLINE"
 	[friends_reset]="$FR_ARCH"
 	[autofriends]="$FR"
 	[random_friends]="$FR"
 	[create_all]="$MUSIC/import"
-	[monochrome]="$MUSIC/mp4-to-monochrome"
-	[convert_3d]="$MUSIC/convert-2-3d"
-	[convert_x265]="$MUSIC/convert-2-x265"
-	[convert_mp3]="$MUSIC/convert-2-mp3"
-	[convert_mp4]="$MUSIC/convert-2-mp4"
+	[monochrome]="$TOOLS/mp4-to-monochrome"
+	[convert_3d]="$TOOLS/convert-2-3d"
+	[convert_x265]="$TOOLS/convert-2-x265"
+	[convert_mp3]="$TOOLS/convert-2-mp3"
+	[convert_mp4]="$TOOLS/convert-2-mp4"
 	[snapshot]="$MUSIC/snapshot"
 	[backup]="$MUSIC/data-backups"
 	[snapshot_import]="$MUSIC/snapshot-import"
 	[import_shazam]="$MUSIC/import:$MUSIC/mp3-out"
-	[dvd]="$MUSIC/DVDs"
-	[cd]="$MUSIC/CDs"
-	[dvd_move]="$MUSIC/import:$MUSIC/DVDs"
-	[cd_move]="$MUSIC/import:$MUSIC/mp3-in:$MUSIC/CDs"
-	[move_exported]="$MUSIC/mp3-in:$MUSIC/exported"
-	[export]="$MUSIC/exported:$MUSIC/export"
+	[dvd]="$OPT/DVDs"
+	[cd]="$OPT/CDs"
+	[dvd_move]="$MUSIC/import:$OPT/DVDs"
+	[cd_move]="$MUSIC/import:$MUSIC/mp3-in:$OPT/CDs"
+	[move_exported]="$MUSIC/mp3-in:$X_OUT"
+	[export]="$X_OUT:$X_IN"
 	[space]="$MUSIC/delete-from-ipfs"
 	[list_build]="$LIST"
 	[list_rotate]="$MUSIC/import"
@@ -436,8 +482,8 @@ declare -A JOB_DIRS=(
 	[motion_stop]="$MUSIC/STOP-MOTION"
 	[motion_init]="$MUSIC/START-MOTION:$MUSIC/STOP-MOTION"
 	[nosync]="$MUSIC/ipfs-urls.nosync"
-	[links_data]="$MUSIC/data"
-	[links_archive]="$MUSIC/data-archive-online"
+	[links_data]="$D_LIVE"
+	[links_archive]="$D_ONLINE"
 	[update]="$MUSIC/script-backups:$MUSIC/.update-last-check"
 	[mirror]="$MUSIC/ipfs-urls-local.html"
 	[fetch_notes]="$MUSIC/toolipfs.png"
@@ -446,7 +492,7 @@ declare -A JOB_DIRS=(
 	[stage1]="$MUSIC/.import:$SEARCH"
 	[retry_failed]="$MUSIC/.import:$SEARCH:$MUSIC/import-failed"
 	[import_run]="$MUSIC"
-	[mp4jpg]="$MUSIC/mp4-to-jpg"
+	[mp4jpg]="$TOOLS/mp4-to-jpg"
 )
 
 # Befehl ausführen, danach fix_perms_since auf die Ordner des Jobs ($1 = Schlüssel in JOB_DIRS)
@@ -1142,7 +1188,7 @@ html_esc() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g'; }
 cnt_m3u()  { sort -u "$1" 2>/dev/null | grep -c Qm; }
 # ipfs-urls.txt: Zeilenformat "<cid>;<pfad>". Ältere Zeilen "<cid>;<pfad>;/ipfs/<cid>" (drittes Feld ist redundant)
 # werden beim Lesen/Zusammenführen auf zwei Felder gekürzt; Kommentarzeilen bleiben.
-# Bestehende ipfs-urls.txt (data, data-archive-online) einmalig auf "<cid>;<pfad>" kürzen und Doppelte entfernen
+# Bestehende ipfs-urls.txt (data/live, data/online) einmalig auf "<cid>;<pfad>" kürzen und Doppelte entfernen
 migrate_urls() (
 	n=0
 	while IFS= read -r -d '' f; do
@@ -1150,7 +1196,7 @@ migrate_urls() (
 		norm_urls < "$f" | awk '!s[$0]++' > "$tmp"
 		if [ -s "$tmp" ] && ! cmp -s "$tmp" "$f"; then cat "$tmp" > "$f" && n=$((n + 1)); fi
 		rm -f "$tmp"
-	done < <(find "$MUSIC/data" "$MUSIC/data-archive-online" -type f -name ipfs-urls.txt -print0 2>/dev/null)
+	done < <(find "$D_LIVE" "$D_ONLINE" -type f -name ipfs-urls.txt -print0 2>/dev/null)
 	log "migrate-urls: $n Datei(en) gekürzt"
 )
 norm_urls() { awk -F';' 'BEGIN{OFS=";"} /^#/{print; next} NF>=2{print $1,$2; next} {print}'; }
@@ -1174,10 +1220,10 @@ b2i_rebuild() (
 	exit 0
 )
 
-# Zustand der Website (index.html für Audio/Video) aus data/.<md5> bauen und veröffentlichen.
+# Zustand der Website (index.html für Audio/Video) aus data/live/.<md5> bauen und veröffentlichen.
 # Nutzt Variablen von b2i_move: work, md5, thisSearch, icon-Datei; cwd = $MUSIC.
 b2i_publish() {
-	local fav="" favcid dd="data/.$md5" files='' link m3uMp3 m3uMp4 c3 c4 act iconIPFS ipns ipfsAddress archive js title hp real addr ic th
+	local fav="" favcid dd="$D_LIVE/.$md5" files='' link m3uMp3 m3uMp4 c3 c4 act iconIPFS ipns ipfsAddress archive js title hp real addr ic th
 	mkdir -p "$dd"
 	cp "$SEARCH" "$dd/"
 	touch "$dd/ipfs-urls.txt"
@@ -1270,7 +1316,7 @@ EOF
 		printf '</div>\n<div style="position: fixed; top:250px; height:50px;z-index:2; background-color: rgba(0, 0, 0, 1.0);"></div>\n'
 		printf '<div style="position: relative; top:250px; z-index:1">\n'
 
-		# Kacheln der anderen Sammlungen (Symlinks in data/)
+		# Kacheln der anderen Sammlungen (Symlinks in data/live/)
 		while IFS= read -r hp; do
 			real=$(readlink -f "$hp")
 			addr=$(tail -n1 "$hp/ipfsAddress.txt" 2>/dev/null)
@@ -1290,7 +1336,7 @@ EOF
 				[ -n "$ic" ] && printf '<br><br><img class="img" style="box-shadow: 1px 1px #000000; display: block;margin-left: auto;margin-right: auto;" src="../%s/ipfs-urls-pic.png" border="1"><br>' "$ic"
 				printf '</div></a>\n'
 			fi
-		done < <(find data/ -mindepth 1 -maxdepth 1 -type l | sort)
+		done < <(find "$D_LIVE/" -mindepth 1 -maxdepth 1 -type l | sort)
 
 		if cfg showArchiveOnline 1; then
 			printf '<br />\n<hr width=100%%></hr>\n--- Archive ---\n<hr width=100%%></hr>\n'
@@ -1300,7 +1346,7 @@ EOF
 				local a3 a4; a3=$(cnt_m3u "$hp/ipfs-urls.audio.m3u"); a4=$(cnt_m3u "$hp/ipfs-urls.video.m3u")
 				[ -n "$title" ] && [ -n "$addr" ] && [ $((a3 + a4)) -gt 0 ] || continue
 				tile "$addr" "$(printf '%s' "$title" | html_esc)" "$a3" "$a4" "$(cat "$hp/icon.txt" 2>/dev/null)"
-			done < <(find data-archive-online/ -mindepth 1 -maxdepth 1 -type d | sort)
+			done < <(find "$D_ONLINE/" -mindepth 1 -maxdepth 1 -type d | sort)
 		fi
 		# Fußzeile (innerhalb des Containers und unterhalb der Kacheln); Link auf das GitHub-Repository
 		local repo; repo=$(cfgv updateRepo); [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || repo=rennschnecke123/ToolIPFS
@@ -1325,7 +1371,7 @@ EOD
 
 	if [ "$(cfgv handleFriendsData)" != 3 ] && cfg shareData 1; then
 		if akey=$(archive_key); then
-			archive=$("$IPFS" add -rQ data-archive-online/ 2>/dev/null | tail -n1)
+			archive=$("$IPFS" add -rQ "$D_ONLINE/" 2>/dev/null | tail -n1)
 			kd="$work/media${akey:+/$akey}"; mkdir -p "$kd"                 # mit key: nirgends verlinktes Unterverzeichnis
 			[ -n "$archive" ] && echo "$archive" > "$kd/archive.txt"
 			cfg shareFriends 1 && cp "$FR_LIST" "$kd/" 2>/dev/null
@@ -1603,12 +1649,12 @@ job_autofriends() (   # */5
 job_chmod() (         # jede Minute
 	[ -e "$MUSIC/chmod.txt" ] && exit 0
 	touch "$MUSIC/chmod.txt"
-	find "$MUSIC" -mindepth 2 -empty -not -path "$FR/*" -delete
+	prune_empty
 	fix_perms "$MUSIC"
 )
 
 job_monochrome() (    # jede Minute
-	d="$MUSIC/mp4-to-monochrome"
+	d="$TOOLS/mp4-to-monochrome"
 	[ -n "$(find "$d" -maxdepth 1 -type f -iname '*.mp4' -not -name '*monochrome*' -not -name '*color*' -print -quit 2>/dev/null)" ] || exit 0
 	recent "$d" 15 && exit 0
 	cd "$d" && makeMonochromMP4
@@ -1620,7 +1666,7 @@ job_fill_random() (   # jede Minute
 	mkdir -p "$d"
 	find "$d" -mmin +10 -iname audio.m3u -exec rm -f {} \; -exec touch {} \;
 	pgrep -x mpg123 >/dev/null && exit 0
-	find "$MUSIC/data/" -name audio.m3u -exec cat {} + 2>/dev/null | m3u_filter | sort -R | uniq > "$d/.audio.m3u.tmp"
+	find "$D_LIVE/" -name audio.m3u -exec cat {} + 2>/dev/null | m3u_filter | sort -R | uniq > "$d/.audio.m3u.tmp"
 	mv -f "$d/.audio.m3u.tmp" "$d/audio.m3u"
 )
 
@@ -1634,7 +1680,7 @@ job_kill_player() (   # jede Minute
 )
 
 job_archive() (       # stündlich (5.sh): inaktive data-Ordner ins Archiv, Quelle erst nach Verifikation löschen
-	SRC="$MUSIC/data"; DST="$MUSIC/data-archive-online"
+	SRC="$D_LIVE"; DST="$D_ONLINE"
 	verify() {
 		(cd "$1" && find -L . -type f -print0) | while IFS= read -r -d '' f; do
 			[ -e "$2/$f" ] || exit 1
@@ -1669,7 +1715,7 @@ job_push_list() (     # stündlich
 )
 
 job_files2dir() (     # */5
-	d="$MUSIC/files2dir"
+	d="$TOOLS/files2dir"
 	automation_on || exit 0
 	[ -n "$(find "$d" -maxdepth 1 -type f -name '*.mp*' -print -quit 2>/dev/null)" ] || exit 0
 	recent "$d" 10 && exit 0
@@ -1832,7 +1878,7 @@ job_space() (         # */5 (3.sh): Pin-Bereinigung mit Sicherungen
 )
 
 job_mark_import() (   # */15
-	find "$MUSIC/data/" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print0 | while IFS= read -r -d '' d; do
+	find "$D_LIVE/" -mindepth 1 -maxdepth 1 -type d -not -name '.*' -print0 | while IFS= read -r -d '' d; do
 		recent "$d" 5 && continue      # nicht mitten im Schreiben wegziehen
 		dest="$MUSIC/import/$(basename "$d")"
 		[ -e "$dest" ] && dest="$dest.$(date +%s)"
@@ -1872,7 +1918,7 @@ job_clean_filenames() ( # */15 (6.sh): a.b.c -> a.c, nie überschreiben
 )
 
 job_slices() (        # jede Minute
-	d="$MUSIC/10s-slices"
+	d="$TOOLS/10s-slices"
 	[ -n "$(find "$d" -maxdepth 1 -type f -print -quit 2>/dev/null)" ] || exit 0
 	recent "$d" 1 && exit 0
 	find "$d" -maxdepth 1 -type f -mmin +1 -iname '*.mp4' -print0 | while IFS= read -r -d '' file; do
@@ -1907,7 +1953,7 @@ job_delete_ipfs() (   # */5
 
 job_concat_mp4() (    # */5
 	automation_on || exit 0
-	base="$MUSIC/concat-mp4"
+	base="$TOOLS/concat-mp4"
 	[ -n "$(find "$base" -mindepth 2 -type f -mmin +5 -print -quit 2>/dev/null)" ] || exit 0
 	[ -z "$(find "$base" -mindepth 2 -type f -mmin -5 -print -quit 2>/dev/null)" ] || exit 0
 	find "$base" -mindepth 1 -maxdepth 1 -type d -print0 | while IFS= read -r -d '' path; do
@@ -1977,8 +2023,8 @@ job_friends() (       # */15 (4.sh): Fremddaten werden validiert, begrenzt und n
 	fi
 	case "$(cfgv handleFriendsData)" in
 		1) dest="$MUSIC/import/" ;;
-		2) dest="$MUSIC/export/" ;;
-		3) dest="$MUSIC/data-archive-online/" ;;
+		2) dest="$X_IN/" ;;
+		3) dest="$D_ONLINE/" ;;
 		*) dest="" ;;
 	esac
 	[ -n "$dest" ] && find "$FR_GLOBAL" -mindepth 1 -maxdepth 1 -exec mv -n {} "$dest" \;
@@ -1998,7 +2044,7 @@ job_create_all() (    # jede Minute
 	[ -z "$(find "$MUSIC/import" -type f -print -quit 2>/dev/null)" ] || exit 0
 	d="$MUSIC/import/@"; mkdir -p "$d"
 	: > "$d/.ipfs-urls.txt"
-	find "$MUSIC/data" "$MUSIC/data-archive-online" -name ipfs-urls.txt -exec cat {} + >> "$d/.ipfs-urls.txt" 2>/dev/null
+	find "$D_LIVE" "$D_ONLINE" -name ipfs-urls.txt -exec cat {} + >> "$d/.ipfs-urls.txt" 2>/dev/null
 	grep -E '\.mp3(;|$)' "$d/.ipfs-urls.txt" | norm_urls | sort -R | uniq | head -n 10 > "$d/ipfs-urls.txt"
 	rm -f "$d/.ipfs-urls.txt"                            # Hilfsdatei, soll nicht mit in IPFS landen
 	cp "$MUSIC/toolipfs.png" "$d/" 2>/dev/null
@@ -2006,14 +2052,14 @@ job_create_all() (    # jede Minute
 
 job_convert_3d() (    # jede Minute
 	command -v convert-2-3d.sh >/dev/null 2>&1 || exit 0
-	cd "$MUSIC/convert-2-3d/" || exit 0
+	cd "$TOOLS/convert-2-3d/" || exit 0
 	find . -type f -not -iname '*sbs*' -iname '*.mp4' -print0 | while IFS= read -r -d '' file; do
 		convert-2-3d.sh "$file" && rm -f -- "$file" || echo "FEHLER: $file bleibt erhalten" >&2
 	done
 )
 
 job_convert_x265() (  # jede Minute
-	cd "$MUSIC/convert-2-x265/" || exit 0
+	cd "$TOOLS/convert-2-x265/" || exit 0
 	find . -type f -not -iname '*h265*' -iname '*.mp4' -print0 | while IFS= read -r -d '' file; do
 		if ffmpeg -nostdin -y -i "$file" -vcodec libx265 "$file.h265.partial.mp4" && [ -s "$file.h265.partial.mp4" ]; then
 			mv -f -- "$file.h265.partial.mp4" "$file.h265.mp4" && rm -f -- "$file"
@@ -2033,13 +2079,13 @@ convert_dir() {       # $1=Ordner $2=Zielendung $3...=ffmpeg-Optionen
 	done
 	find "$d" -mindepth 1 -empty -delete
 }
-job_convert_mp3() ( convert_dir "$MUSIC/convert-2-mp3/" mp3 -codec:a libmp3lame -qscale:a 0 )
-job_convert_mp4() ( convert_dir "$MUSIC/convert-2-mp4/" mp4 -vcodec libx264 -acodec aac )
+job_convert_mp3() ( convert_dir "$TOOLS/convert-2-mp3/" mp3 -codec:a libmp3lame -qscale:a 0 )
+job_convert_mp4() ( convert_dir "$TOOLS/convert-2-mp4/" mp4 -vcodec libx264 -acodec aac )
 
 job_move_exported() ( # */15
 	cfg moveExported 1 || exit 0
-	[ -n "$(find "$MUSIC/exported/" -type f -not -name .syncStatus -print -quit 2>/dev/null)" ] || exit 0
-	symbolizer "$MUSIC/exported/" "$MUSIC/mp3-in/" blackhole
+	[ -n "$(find "$X_OUT/" -type f -not -name .syncStatus -print -quit 2>/dev/null)" ] || exit 0
+	symbolizer "$X_OUT/" "$MUSIC/mp3-in/" blackhole
 )
 
 job_snapshot() (      # jede Minute (8.sh)
@@ -2050,7 +2096,7 @@ job_snapshot() (      # jede Minute (8.sh)
 	touch "$F_SNAP" "$RUNF"; trap 'rm -f "$RUNF"' EXIT
 	path="$MUSIC/snapshot"; mkdir -p "$path/data" "$path/archive"; cd "$path" || exit 1
 	[ -d "$MUSIC/data-backups" ] && cp -avlnr "$MUSIC/data-backups/." data/
-	[ -d "$MUSIC/data-archive-online" ] && cp -avlnr "$MUSIC/data-archive-online/." archive/
+	[ -d "$D_ONLINE" ] && cp -avlnr "$D_ONLINE/." archive/
 	wget -w 0 -e robots=off -U "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1; SV1)" \
 		-m --convert-links --page-requisites -nH --level=3 "http://127.0.0.1:8080/ipfs/$id/index.html"
 	printf '<html><head><script>window.location.href = "ipfs/%s/index.html";</script></head><body style="background-color: rgba(50,50,50, 1.0)"><a href="ipfs/%s/index.html">START</a></body></html>\n' "$id" "$id" > index.html
@@ -2064,7 +2110,7 @@ job_backup() (        # stündlich: hardlink-Backups
 	prev=$(find "$B" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -n | tail -n1)
 	new=$(date +%s)
 	opt=(); [ -n "$prev" ] && opt=(--link-dest="$B/$prev")
-	rsync -aL "${opt[@]}" "$MUSIC/data/" "$B/$new/" || log "Backup-rsync meldete Fehler"
+	rsync -aL "${opt[@]}" "$D_LIVE/" "$B/$new/" || log "Backup-rsync meldete Fehler"
 )
 job_backup_prune() (  # stündlich: nach Ordnername (Zeitstempel), nicht nach mtime der Dateien
 	B="$MUSIC/data-backups"; now=$(date +%s)
@@ -2103,26 +2149,26 @@ job_dvd() (           # jede Minute
 	[ -n "$folder" ] || exit 0
 	sf=$(safe_name "$folder"); st=$(safe_name "$title")
 	[ -n "$sf" ] && [ -n "$st" ] || exit 0
-	[ -e "$MUSIC/DVDs/$sf/$st.mp4" ] && exit 0
+	[ -e "$OPT/DVDs/$sf/$st.mp4" ] && exit 0
 	touch "$DVF"; trap 'rm -f "$DVF"' EXIT
-	mkdir -p "$MUSIC/DVDs/$sf" "$MUSIC/.DVDs/$sf"
-	if HandBrakeCLI --no-dvdnav -O --main-feature --input /dev/sr0 --output "$MUSIC/.DVDs/$sf/$st.mp4" \
+	mkdir -p "$OPT/DVDs/$sf" "$OPT/.DVDs/$sf"
+	if HandBrakeCLI --no-dvdnav -O --main-feature --input /dev/sr0 --output "$OPT/.DVDs/$sf/$st.mp4" \
 		--format av_mp4 --optimize --encoder x264 --encoder-tune film --encoder-level 3.1 --encoder-preset fast \
 		--two-pass --quality 20 --vfr --audio-lang-list ger,eng,\* --aname German,English,\* --aencoder fdk_aac --ab 128 --markers \
-		>> "$MUSIC/DVDs/$sf/import.log" 2>&1; then
+		>> "$OPT/DVDs/$sf/import.log" 2>&1; then
 		eject /dev/sr0
-		rsync -a "$MUSIC/.DVDs/$sf" "$MUSIC/DVDs/"
+		rsync -a "$OPT/.DVDs/$sf" "$OPT/DVDs/"
 	else
 		log "HandBrake fehlgeschlagen: $sf"; eject /dev/sr0
 	fi
-	rm -rf "$MUSIC/.DVDs/$sf"
+	rm -rf "$OPT/.DVDs/$sf"
 )
 
 job_dvd_move() (
 	[ ! -e "$MUSIC/CD-IMPORT.RUNNING" ] && [ ! -e "$MUSIC/DVD-IMPORT.RUNNING" ] && cfg autoimport_DVD 1 || exit 0
-	recent "$MUSIC/DVDs" 10 && exit 0
-	old_exists "$MUSIC/DVDs" 10 || exit 0
-	find "$MUSIC/DVDs" -mindepth 1 -maxdepth 1 -exec mv -n {} "$MUSIC/import/" \;
+	recent "$OPT/DVDs" 10 && exit 0
+	old_exists "$OPT/DVDs" 10 || exit 0
+	find "$OPT/DVDs" -mindepth 1 -maxdepth 1 -exec mv -n {} "$MUSIC/import/" \;
 )
 
 job_cd() (            # jede Minute
@@ -2133,31 +2179,31 @@ job_cd() (            # jede Minute
 	title=$(lsblk -n -o LABEL /dev/sr0 2>/dev/null | head -n1 | tr -d '[:space:]')
 	[ -z "$title" ] || exit 0          # mit Label = Daten-/Video-Disc, nicht Audio-CD
 	touch "$CDF"; trap 'rm -f "$CDF"' EXIT
-	d="$MUSIC/CDs/$(date +%s%N)"; mkdir -p "$d"; cd "$d" || exit 1
+	d="$OPT/CDs/$(date +%s%N)"; mkdir -p "$d"; cd "$d" || exit 1
 	if cdparanoia -XYB; then
 		find . -iname '*.wav' -exec lame --r3mix {} \; -delete
 	else
 		log "cdparanoia fehlgeschlagen"
 	fi
 	eject /dev/sr0                      # immer auswerfen, sonst Endlos-Wiederholung jede Minute
-	find "$MUSIC/CDs/" -mindepth 1 -empty -delete
+	find "$OPT/CDs/" -mindepth 1 -empty -delete
 )
 
 job_cd_move() (
 	[ ! -e "$MUSIC/CD-IMPORT.RUNNING" ] && [ ! -e "$MUSIC/DVD-IMPORT.RUNNING" ] || exit 0
-	recent "$MUSIC/CDs" 10 && exit 0
-	old_exists "$MUSIC/CDs" 10 || exit 0
+	recent "$OPT/CDs" 10 && exit 0
+	old_exists "$OPT/CDs" 10 || exit 0
 	case "$(cfgv autoimport_CD)" in
 		2) dest="$MUSIC/mp3-in/" ;;
 		1) dest="$MUSIC/import/" ;;
 		*) exit 0 ;;
 	esac
-	find "$MUSIC/CDs" -mindepth 1 -maxdepth 1 -exec mv -n {} "$dest" \;
+	find "$OPT/CDs" -mindepth 1 -maxdepth 1 -exec mv -n {} "$dest" \;
 )
 
 job_export() (        # */5: eine Runde, keine Endlosschleife mehr
 	automation_on || exit 0
-	e="$MUSIC/export"; EF="$MUSIC/ipfs-urls.EXPORT-RUNNING"
+	e="$X_IN"; EF="$MUSIC/ipfs-urls.EXPORT-RUNNING"
 	old_exists "$e" 5 || exit 0
 	recent "$e" 5 && exit 0
 	[ ! -e "$EF" ] || exit 0
@@ -2179,14 +2225,14 @@ job_export() (        # */5: eine Runde, keine Endlosschleife mehr
 		# übrige Dateien nach exported/<name>/: nie überschreiben; identische Datei schon vorhanden = Quelle löschen,
 		# gleicher Name mit anderem Inhalt = mit Zählerpräfix ablegen
 		if [ -n "$(find "$e/$name" -maxdepth 1 -type f -print -quit 2>/dev/null)" ]; then
-			x="$MUSIC/exported/$name"; mkdir -p "$x"
+			x="$X_OUT/$name"; mkdir -p "$x"
 			find "$e/$name" -maxdepth 1 -type f -print0 | while IFS= read -r -d '' f; do
 				b=${f##*/}; dest="$x/$b"; n=1
 				if [ -e "$dest" ] && cmp -s "$f" "$dest"; then rm -f -- "$f"; continue; fi
 				while [ -e "$dest" ]; do dest="$x/${n}_$b"; n=$((n+1)); done
 				mv -n -- "$f" "$dest"
 			done
-			fix_perms "$MUSIC/exported"
+			fix_perms "$X_OUT"
 		fi
 		# Aufräumen: nur Symlinks und leere Ordner bleiben übrig -> weg (auch der Ordner export/<name> selbst)
 		cd "$e" || continue
@@ -2208,8 +2254,8 @@ make_links() (        # $1 = Basisordner; Menschen-lesbare Symlinks
 		ln -s -- "$dir" "$name" 2>/dev/null
 	done
 )
-job_links_data()    ( make_links "$MUSIC/data" )
-job_links_archive() ( make_links "$MUSIC/data-archive-online" )
+job_links_data()    ( make_links "$D_LIVE" )
+job_links_archive() ( make_links "$D_ONLINE" )
 
 job_stop_button() (   # jede Minute
 	[ -e "$F_STOP" ] && exit 0
@@ -2219,20 +2265,20 @@ job_stop_button() (   # jede Minute
 job_list_build() (    # jede Minute
 	[ ! -s "$LIST" ] && automation_on && [ ! -e "$F_ROT_LIST" ] || exit 0
 	touch "$LIST"
-	[ -n "$(ls -A "$MUSIC/data" 2>/dev/null)" ] || exit 0
+	[ -n "$(ls -A "$D_LIVE" 2>/dev/null)" ] || exit 0
 	{
 		# Standard: Suchbegriffe aus den sichtbaren symbolischen Ordnern (der Link wird verfolgt)
-		find "$MUSIC/data" -mindepth 1 -maxdepth 1 -type l -not -name '.*' -print0 \
+		find "$D_LIVE" -mindepth 1 -maxdepth 1 -type l -not -name '.*' -print0 \
 			| while IFS= read -r -d '' l; do awk 'NF' "$l/ipfs-urls-import-searchlist.txt" 2>/dev/null; done
 		# Optional (fetchListHiddenDirs:1): zusätzlich die realen, auch versteckten Ordner (.<md5>) - wie früher
 		cfg fetchListHiddenDirs 1 \
-			&& find "$MUSIC/data" -mindepth 2 -name ipfs-urls-import-searchlist.txt -exec awk 'NF' {} + 2>/dev/null
+			&& find "$D_LIVE" -mindepth 2 -name ipfs-urls-import-searchlist.txt -exec awk 'NF' {} + 2>/dev/null
 	} | sort -u >> "$LIST"
 	touch "$F_ROT_DATA"
 )
 job_list_rotate() (   # jede Minute
 	[ -z "$(find "$MUSIC/import" -type f -print -quit 2>/dev/null)" ] && automation_on && [ ! -e "$F_ROT_DATA" ] || exit 0
-	find "$MUSIC/data" -mindepth 1 -maxdepth 1 -not -name '.*' -exec cp -avLnr {} "$MUSIC/import/" \;
+	find "$D_LIVE" -mindepth 1 -maxdepth 1 -not -name '.*' -exec cp -avLnr {} "$MUSIC/import/" \;
 	touch "$F_ROT_LIST"
 )
 
@@ -2632,7 +2678,7 @@ audio_test() {
 }
 
 mp4jpg_pass() {
-	local d="$MUSIC/mp4-to-jpg" file out
+	local d="$TOOLS/mp4-to-jpg" file out
 	if ! recent "$d" 5 && [ -n "$(find "$d" -maxdepth 1 -type f -iname '*.mp4' -print -quit 2>/dev/null)" ]; then
 		find "$d" -maxdepth 1 -type f -mmin +5 -iname '*.mp4' -print0 | while IFS= read -r -d '' file; do
 			out="${file%.*}"; mkdir -p "$out"          # eigener Ordner je Video, nichts wird überschrieben
@@ -2676,10 +2722,10 @@ boot_init() {
 	[ -s "$MUSIC/notes.jpg" ] && [ ! -e "$MUSIC/toolipfs.png" ] && mv -n -- "$MUSIC/notes.jpg" "$MUSIC/toolipfs.png"
 	# Umbenennung 1min-slices -> 10s-slices: vorhandenen Ordner übernehmen
 	if [ -d "$MUSIC/1min-slices" ]; then
-		if [ -e "$MUSIC/10s-slices" ]; then
-			find "$MUSIC/1min-slices" -mindepth 1 -maxdepth 1 -exec mv -n {} "$MUSIC/10s-slices/" \; && rmdir "$MUSIC/1min-slices" 2>/dev/null
+		if [ -e "$TOOLS/10s-slices" ]; then
+			find "$MUSIC/1min-slices" -mindepth 1 -maxdepth 1 -exec mv -n {} "$TOOLS/10s-slices/" \; && rmdir "$MUSIC/1min-slices" 2>/dev/null
 		else
-			mv -n "$MUSIC/1min-slices" "$MUSIC/10s-slices"
+			mv -n "$MUSIC/1min-slices" "$TOOLS/10s-slices"
 		fi
 	fi
 	# Umbenennung mp3-unerkannt -> mp3-unknown: vorhandenen Ordner übernehmen
@@ -2702,9 +2748,10 @@ boot_init() {
 		if [ -e "$new" ]; then find "$old" -mindepth 1 -maxdepth 1 -exec mv -n {} "$new/" \; && rmdir "$old" 2>/dev/null
 		else mv -n -- "$old" "$new"; fi
 	done
-	for d in mp4-to-monochrome mp4-to-jpg data2web concat-mp4 convert-2-mp3 convert-2-mp4 convert-2-3d convert-2-x265 \
-	         data friends friends/archive friends/global data-archive-offline CAM CDs DVDs mp3-in mp3-out mp3-unknown import export exported \
-	         snapshot snapshot-import randomPlay delete-from-ipfs 10s-slices clean-filenames files2dir import-failed data-backups trash logs \
+	migrate_layout
+	for d in tools/mp4-to-monochrome tools/mp4-to-jpg data2web tools/concat-mp4 tools/convert-2-mp3 tools/convert-2-mp4 tools/convert-2-3d tools/convert-2-x265 \
+	         data data/live data/online data/offline friends friends/archive friends/global CAM optical/CDs optical/DVDs mp3-in mp3-out mp3-unknown import export/input export/output \
+	         snapshot snapshot-import randomPlay delete-from-ipfs tools/10s-slices clean-filenames tools/files2dir import-failed data-backups trash logs \
 	         ipfs-urls.nosync; do
 		mkdir -p "$MUSIC/$d"
 	done
@@ -2716,7 +2763,7 @@ boot_init() {
 	else
 		rm -rf "$MUSIC/.import"
 	fi
-	rm -rf "$MUSIC/.DVDs"; rm -f "$MUSIC/.import.retry"
+	rm -rf "$OPT/.DVDs"; rm -f "$MUSIC/.import.retry"
 	# übrig gebliebene Arbeitsordner der Spiegelung (.mirror.XXXXXX) löschen; die Datei .mirror.cid bleibt
 	find "$MUSIC" -maxdepth 1 -type d -name '.mirror.*' -exec rm -rf {} + 2>/dev/null
 	migrate_urls
@@ -2724,10 +2771,10 @@ boot_init() {
 	      "$MUSIC/ipfs-urls.EXPORT-RUNNING" "$MUSIC/DVD-IMPORT.RUNNING" "$MUSIC/CD-IMPORT.RUNNING" "$MUSIC/YT-DL-RUNNING" \
 	      "$MUSIC/MP3-CONVERTER-RUNNING" "$MUSIC/snapshot.RUNNING" "$MUSIC/snapshotImport.RUNNING"
 	touch "$F_SNAP"
-	find "$MUSIC/data/" -type f -iname '*.mp[34]' -delete 2>/dev/null
+	find "$D_LIVE/" -type f -iname '*.mp[34]' -delete 2>/dev/null
 	find "$MUSIC" -maxdepth 1 -type f -iname '*.mp[34]' -delete
-	find "$MUSIC" -mindepth 2 -empty -not -path "$FR/*" -delete 2>/dev/null
-	find "$MUSIC/data/" -mmin +15 -empty -delete 2>/dev/null
+	prune_empty
+	find "$D_LIVE/" -mmin +15 -empty -delete 2>/dev/null
 	fix_perms "$MUSIC"
 	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
 	archive_key >/dev/null 2>&1                   # group gesetzt -> key sofort in die ripfs.conf eintragen
