@@ -23,6 +23,7 @@
 #   ripfsd.sh audio-autoconf       funktionierende Audio-Einstellungen suchen und in ripfs.conf eintragen
 #   ripfsd.sh audio-test           Soundkarte/Geräte für mpg123 testen (Diagnose)
 #   ripfsd.sh update               sofort mit GitHub vergleichen (ignoriert updateInterval)
+#   ripfsd.sh ytdlp-update         yt-dlp (und ggf. deno) von GitHub installieren bzw. aktualisieren
 #
 # Konfiguration (ripfs.conf, Format "schluessel:wert"), zusätzlich zu den
 # bisherigen Schlüsseln:
@@ -45,10 +46,10 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.25
+RIPFSD_VERSION=1.12.26
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
+export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
 
 MUSIC="$HOME/.ipfs/music"
 CONF="$MUSIC/ripfs.conf"
@@ -71,6 +72,8 @@ F_ROT_DATA="$MUSIC/ipfs-urls.delete-this-file-to-rotate-data"
 F_SNAP="$MUSIC/ipfs-urls.delete-this-file-2-make-server-snapshot"
 SEARCH="$MUSIC/ipfs-urls-import-searchlist.txt"
 LIST="$MUSIC/ipfs-urls-list.txt"
+YTDLP="$HOME/.local/bin/yt-dlp"              # von GitHub installiert und aktuell gehalten (job_ytdlp)
+DENO="$HOME/.local/bin/deno"                 # JavaScript-Laufzeit für yt-dlp (YouTube), falls keine andere vorhanden ist
 FR="$MUSIC/friends"                          # alles zu Freunden: friends.txt, archive/ (früher friends-archive), global/ (früher global-archive)
 FR_LIST="$FR/friends.txt"
 FR_ARCH="$FR/archive"
@@ -288,6 +291,14 @@ ytMaxSleepInterval:180
 # yt-dlp player client (android, tv, web, ...); if YouTube blocks with "not a bot", try another one
 ytPlayerClient:android
 
+# yt-dlp is installed from GitHub (~/.local/bin/yt-dlp, SHA-256 checked) and kept up to date.
+# check for a newer version every N hours (0: only install when missing, never update)
+ytdlpUpdateHours:24
+
+# YouTube needs a JavaScript runtime for yt-dlp: install deno from GitHub when no deno/bun/node>=20/qjs
+# is available (0:no, 1:yes)
+ytdlpDeno:1
+
 # ======================================================================
 # Friends and sharing
 # ======================================================================
@@ -485,6 +496,7 @@ declare -A JOB_DIRS=(
 	[links_data]="$D_LIVE"
 	[links_archive]="$D_ONLINE"
 	[update]="$MUSIC/script-backups:$MUSIC/.update-last-check"
+	[ytdlp]="$MUSIC/.ytdlp-last-check"
 	[mirror]="$MUSIC/ipfs-urls-local.html"
 	[fetch_notes]="$MUSIC/toolipfs.png"
 	[fetch_js]="$MUSIC/toolipfs.js"
@@ -2292,8 +2304,138 @@ job_from_yt() (       # jede Minute (mit 30 s Versatz)
 	sed -i 's/ /+/g' "$LIST"
 )
 
+#######################################################################
+# yt-dlp von GitHub: installieren, prüfen (SHA-256), aktuell halten; Voraussetzungen sicherstellen
+#######################################################################
+# neuester Release-Tag eines GitHub-Projekts (ohne API-Limit über die Weiterleitung von /releases/latest)
+gh_latest_tag() {
+	local u; u=$(curl -fsSIL --proto =https --proto-redir =https --tlsv1.2 --max-time 60 -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest" 2>/dev/null) || return 1
+	[[ $u == */releases/tag/* ]] || return 1
+	printf '%s' "${u##*/}"
+}
+gh_download() { curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --max-time 900 --max-filesize 400000000 -o "$2" "$1"; }
+
+# fehlende Pakete per apt nachinstallieren (nur mit sudo -n); sonst klare Meldung
+apt_need() {
+	[ "$#" -gt 0 ] || return 0
+	if sudo -n true 2>/dev/null; then
+		log "installiere fehlende Pakete: $*"
+		{ sudo -n apt-get update; sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; } >> "$LOGDIR/ytdlp_apt.log" 2>&1 || { log "apt-get install fehlgeschlagen: $*"; return 1; }
+	else
+		log "Voraussetzung fehlt: $* - bitte installieren: sudo apt install $*"; return 1
+	fi
+}
+
+# Python >= 3.10 finden (nur für die Python-Variante von yt-dlp nötig); Ausgabe: Pfad
+find_python() {
+	local c
+	for c in python3.14 python3.13 python3.12 python3.11 python3.10 python3; do
+		command -v "$c" >/dev/null 2>&1 || continue
+		"$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null && { command -v "$c"; return 0; }
+	done
+	return 1
+}
+
+# Release-Datei passend zur Architektur: eigenständige Programme (bringen Python mit), sonst die Python-Datei
+ytdlp_asset() {
+	local m musl=""; m=$(uname -m)
+	ldd --version 2>&1 | grep -qi musl && musl=1
+	case $m in
+		x86_64|amd64)   [ -n "$musl" ] && echo yt-dlp_musllinux         || echo yt-dlp_linux ;;
+		aarch64|arm64)  [ -n "$musl" ] && echo yt-dlp_musllinux_aarch64 || echo yt-dlp_linux_aarch64 ;;
+		armv7l|armv7)   echo yt-dlp_linux_armv7l ;;
+		*)              echo yt-dlp ;;
+	esac
+}
+
+# JavaScript-Laufzeit für YouTube sicherstellen: vorhandenes deno/bun/node>=20/qjs genügt, sonst deno von GitHub
+node_ok() { command -v node >/dev/null 2>&1 && node -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)' 2>/dev/null; }
+ytdlp_js_args() {
+	if command -v deno >/dev/null 2>&1; then :
+	elif command -v bun >/dev/null 2>&1; then echo "--js-runtimes bun"
+	elif node_ok; then echo "--js-runtimes node"
+	elif command -v qjs >/dev/null 2>&1; then echo "--js-runtimes quickjs"; fi
+}
+ensure_deno() (
+	[ "$(cfgv ytdlpDeno)" = 0 ] && exit 0
+	dtag=$(gh_latest_tag denoland/deno) || { log "deno: neueste Version nicht ermittelbar"; exit 1; }
+	if [ -x "$DENO" ]; then
+		[ "$("$DENO" --version 2>/dev/null | awk 'NR==1{print $2}')" = "${dtag#v}" ] && exit 0      # eigenes deno ist aktuell
+	else
+		{ command -v deno || command -v bun || node_ok && echo ok || command -v qjs; } >/dev/null 2>&1 && exit 0   # andere Laufzeit vorhanden
+	fi
+	case $(uname -m) in x86_64|amd64) tr_=x86_64-unknown-linux-gnu ;; aarch64|arm64) tr_=aarch64-unknown-linux-gnu ;; *) log "deno: Architektur $(uname -m) nicht unterstützt - bitte node >= 20 installieren"; exit 1 ;; esac
+	command -v unzip >/dev/null 2>&1 || apt_need unzip || exit 1
+	tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
+	base="https://github.com/denoland/deno/releases/download/$dtag/deno-$tr_.zip"
+	gh_download "$base" "$tmp/d.zip" || { log "deno: Download fehlgeschlagen"; exit 1; }
+	if gh_download "$base.sha256sum" "$tmp/d.sum" 2>/dev/null; then       # Prüfsumme, wenn GitHub eine bereitstellt
+		[ "$(awk '{print $1}' "$tmp/d.sum")" = "$(sha256sum "$tmp/d.zip" | cut -d' ' -f1)" ] || { log "deno: Prüfsumme stimmt nicht - abgebrochen"; exit 1; }
+	else log "deno: keine Prüfsumme bei GitHub gefunden - Download nur per TLS gesichert"; fi
+	unzip -oq "$tmp/d.zip" -d "$tmp" && chmod 755 "$tmp/deno" && "$tmp/deno" --version >/dev/null 2>&1 || { log "deno: Programm lässt sich nicht starten"; exit 1; }
+	mkdir -p "$(dirname "$DENO")" && mv -f "$tmp/deno" "$DENO.new" && mv -f "$DENO.new" "$DENO" && log "deno $dtag installiert: $DENO"
+)
+
+# yt-dlp installieren bzw. aktualisieren; $1=1 erzwingt die Prüfung (ignoriert ytdlpUpdateHours)
+job_ytdlp() (
+	force=${1:-0}
+	mkdir -p "$RUN"
+	exec 8>"$RUN/ytdlp.lock"
+	if [ "$force" = 1 ]; then flock -w 900 8 || exit 1; else flock -n 8 || exit 0; fi
+	hrs=$(cfgv ytdlpUpdateHours | tr -dc '0-9'); hrs=$((10#${hrs:-24}))
+	stamp="$MUSIC/.ytdlp-last-check"
+	if [ "$force" != 1 ] && [ -x "$YTDLP" ]; then
+		[ "$hrs" -eq 0 ] && exit 0
+		if [ -f "$stamp" ]; then age=$(( $(date +%s) - $(stat -c %Y "$stamp") )); [ "$age" -lt $((hrs * 3600 - 300)) ] && exit 0; fi
+	fi
+	# Voraussetzungen: curl (Download), ffmpeg (Zusammenführen/Umwandeln)
+	need=(); command -v curl >/dev/null 2>&1 || need+=(curl ca-certificates)
+	command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 || need+=(ffmpeg)
+	[ "${#need[@]}" -gt 0 ] && apt_need "${need[@]}"
+	command -v curl >/dev/null 2>&1 || { log "yt-dlp: curl fehlt - Installation nicht möglich"; exit 1; }
+	tag=$(gh_latest_tag yt-dlp/yt-dlp) || { log "yt-dlp: neueste Version auf GitHub nicht ermittelbar"; exit 1; }
+	[[ $tag =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$ ]] || { log "yt-dlp: unerwartete Versionsnummer '$tag'"; exit 1; }
+	touch "$stamp"
+	cur=""; [ -x "$YTDLP" ] && cur=$("$YTDLP" --version 2>/dev/null | head -n1)
+	if [ "$cur" = "$tag" ]; then
+		log "yt-dlp ist aktuell ($cur)"
+	else
+		tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
+		url="https://github.com/yt-dlp/yt-dlp/releases/download/$tag"
+		gh_download "$url/SHA2-256SUMS" "$tmp/sums" || { log "yt-dlp: Prüfsummen von GitHub nicht ladbar - abgebrochen"; exit 1; }
+		asset=$(ytdlp_asset); ok=0
+		for try in 1 2; do
+			gh_download "$url/$asset" "$tmp/$asset" || { log "yt-dlp: Download von $asset fehlgeschlagen"; exit 1; }
+			want=$(awk -v f="$asset" '$2==f || $2=="*"f {print $1; exit}' "$tmp/sums")
+			[ -n "$want" ] && [ "$want" = "$(sha256sum "$tmp/$asset" | cut -d' ' -f1)" ] || { log "yt-dlp: Prüfsumme von $asset stimmt nicht - abgebrochen (alte Version bleibt)"; exit 1; }
+			if [ "$asset" = yt-dlp ]; then
+				# Python-Variante: braucht Python >= 3.10
+				py=$(find_python) || { apt_need python3 >/dev/null 2>&1; py=$(find_python); } || { log "yt-dlp: Python >= 3.10 nicht gefunden (vorhanden: $(python3 -V 2>&1)) - bitte python3.10 oder neuer installieren"; exit 1; }
+				pyz="$HOME/.local/share/ripfsd/yt-dlp.pyz"; mkdir -p "$(dirname "$pyz")" "$(dirname "$YTDLP")"
+				mv -f "$tmp/$asset" "$pyz.new" && mv -f "$pyz.new" "$pyz"
+				printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$py" "$pyz" > "$tmp/wrapper" && chmod 755 "$tmp/wrapper"
+				"$tmp/wrapper" --version >/dev/null 2>&1 || { log "yt-dlp: Python-Variante startet nicht (Python: $py)"; exit 1; }
+				mkdir -p "$(dirname "$YTDLP")"; mv -f "$tmp/wrapper" "$YTDLP.new" && mv -f "$YTDLP.new" "$YTDLP"; ok=1; break
+			fi
+			chmod 755 "$tmp/$asset"
+			if [ "$("$tmp/$asset" --version 2>/dev/null | head -n1)" = "$tag" ]; then
+				mkdir -p "$(dirname "$YTDLP")"; mv -f "$tmp/$asset" "$YTDLP.new" && mv -f "$YTDLP.new" "$YTDLP"; ok=1; break
+			fi
+			log "yt-dlp: $asset lässt sich auf diesem System nicht starten - Python-Variante wird versucht"; asset=yt-dlp
+		done
+		[ "$ok" = 1 ] || exit 1
+		log "yt-dlp ${cur:+$cur -> }$tag von GitHub installiert ($YTDLP)"
+	fi
+	ensure_deno
+	exit 0
+)
+
 job_yt_fetch() (      # jede Minute (7.sh)
 	! import_flag && [ ! -e "$F_YT" ] || exit 0
+	if [ ! -x "$YTDLP" ]; then                  # yt-dlp fehlt: von GitHub installieren, sonst nichts anfassen
+		log "yt-dlp fehlt - Installation von GitHub"
+		job_ytdlp 1 && [ -x "$YTDLP" ] || { log "yt-dlp nicht verfügbar - Download wird übersprungen"; exit 1; }
+	fi
 	YF="$MUSIC/YT-DL-RUNNING"
 	mkdir -p "$MUSIC/.import"
 	touch "$F_YT" "$SEARCH"
@@ -2306,12 +2448,13 @@ job_yt_fetch() (      # jede Minute (7.sh)
 	smin=$(cfgv ytSleepInterval | tr -dc '0-9');    smin=$((10#${smin:-90}))
 	smax=$(cfgv ytMaxSleepInterval | tr -dc '0-9'); smax=$((10#${smax:-180})); [ "$smax" -ge "$smin" ] || smax=$smin
 	client=$(cfgv ytPlayerClient | tr -dc 'A-Za-z0-9_,'); client=${client:-android}
+	read -ra jsa <<< "$(ytdlp_js_args)"          # JavaScript-Laufzeit für YouTube (deno ist Standard; sonst bun/node/quickjs)
 	while IFS= read -r search; do
 		[ -n "$search" ] || continue
 		automation_on || { log "Automatik aus - YouTube-Download abgebrochen"; break; }
 		term=${search//+/ }
 		touch "$YF"
-		yt-dlp "ytsearch${hits}:${term}" \
+		"$YTDLP" "${jsa[@]}" "ytsearch${hits}:${term}" \
 			-f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" \
 			--merge-output-format mp4 --recode-video mp4 --no-playlist --age-limit 0 \
 			--download-archive "$MUSIC/doneFile.log" --ignore-errors \
@@ -2835,7 +2978,7 @@ tick() {
 		run random_friends job_random_friends; run data2web job_data2web
 		run links_archive job_links_archive
 		run trash job_trash;       run logrotate job_logrotate; run unknown_cleanup job_unknown_cleanup
-		run update job_update;     run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon
+		run update job_update;     run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon; run ytdlp job_ytdlp
 	fi
 	# --- täglich 00:00 ---
 	if [ "$m" -eq 0 ] && [ "$h" -eq 0 ]; then
@@ -2867,7 +3010,7 @@ main() {
 		PIDS+=($!)
 	done
 
-	( sleep 90; run update job_update; sleep 30; run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon ) 200>&- &       # erste Prüfungen kurz nach dem Start
+	( sleep 90; run update job_update; run ytdlp job_ytdlp; sleep 30; run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon ) 200>&- &       # erste Prüfungen kurz nach dem Start
 	local last=""
 	while :; do
 		if [ -e "$RUN/restart.pending" ] && restart_idle; then restart_self; fi
@@ -2895,6 +3038,7 @@ case "${1:-daemon}" in
 	audio-autoconf)                     audio_autoconf_apply ;;
 	volume)                             shift; volume_cmd "$@" ;;
 	update)                             job_update 1 ;;
+	ytdlp-update)                       job_ytdlp 1 ;;
 	job)                                shift; "$@" ;;
 	*) sed -n '2,27p' "$0"; exit 1 ;;
 esac
