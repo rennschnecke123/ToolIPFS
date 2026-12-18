@@ -1,18 +1,13 @@
 # ToolIPFS – Anwenderhandbuch
 
-**ToolIPFS** ist die Gesamtsoftware. `ripfsd.sh` ist der zugehörige Hintergrunddienst.
-
-Diese README ist die textbasierte Ausgabe des Anwenderhandbuchs und kann direkt in einem GitHub-Repository verwendet werden. Alle Arbeitsverzeichnisse werden relocierbar und ausschließlich relativ zu `../music/` beschrieben.
-
----
-
-**Version:** 1.12.12\
+**Version:** 1.12.28\
 **Betriebssystem:** Linux\
-**Hintergrunddienst:** `ripfsd.sh`\
+**Hauptverzeichnis:** `../music/`  
 **Konfigurationsdatei:** `../music/ripfs.conf`
 
-ToolIPFS ist die Gesamtsoftware. `ripfsd.sh` ist der zugehörige Hintergrunddienst. Diese Anleitung beschreibt die Bedienung von ToolIPFS, die wichtigsten
-Einstellungen, die Medienverwaltung sowie die Fehlersuche. Sie richtet
+Diese Anleitung beschreibt die Gesamtsoftware ToolIPFS, ihre Funktionen,
+die Medienverwaltung, die Konfiguration und die Fehlersuche. Der
+Hintergrunddienst der Software heißt `ripfsd.sh`. Die Anleitung richtet
 sich an Anwender und enthält keine Code- oder Entwicklungsanalyse.
 
 ## Inhaltsverzeichnis
@@ -38,9 +33,9 @@ sich an Anwender und enthält keine Code- oder Entwicklungsanalyse.
 
 ## 1. Überblick
 
-ripfsd.sh ist ein Hintergrunddienst zur Verwaltung von Dateien und
-Medien unter Linux. Er verbindet die lokale Medienverwaltung mit dem
-dezentralen IPFS-Netzwerk.
+ToolIPFS ist eine Linux-Software zur Verwaltung von Dateien und Medien
+mit Anbindung an das dezentrale IPFS-Netzwerk. Der Hintergrunddienst
+`ripfsd.sh` übernimmt dabei die laufende Verwaltung und Automatisierung.
 
 Zu den Funktionen gehören:
 
@@ -131,42 +126,40 @@ Der Programm-Pfad muss zum tatsächlichen Installationsort passen.
 
 ## 4. Verzeichnisstruktur
 
-Das zentrale Arbeitsverzeichnis wird in dieser Anleitung relativ als `../music/` angegeben. Alle weiteren Verzeichnisse und Dateien beziehen sich auf dieses Verzeichnis. Dadurch bleibt die Dokumentation unabhängig vom konkreten Speicherort des Projekts.
+ToolIPFS verwendet eine überarbeitete, gegliederte Verzeichnisstruktur. Die folgenden Angaben beziehen sich auf das Arbeitsverzeichnis `../music/`.
 
-  Verzeichnis               Bedeutung
-  ------------------------- --------------------------------------------
-  `data/`                   Aktive Mediensammlungen
-  `data-archive-online/`    Online-Archiv
-  `data-archive-offline/`   Offline-Archiv
-  `.import/`                Temporärer Importbereich
-  `import/`                 Für die Verarbeitung vorgesehene Importe
-  `import-failed/`          Fehlgeschlagene oder unterbrochene Importe
-  `export/`                 Exportbereich
-  `exported/`               Bereits exportierte Daten
-  `friends-archive/`        Daten von Freunden
-  `global-archive/`         Zusammengeführtes Archiv
-  `randomPlay/`             Playlisten für die Zufallswiedergabe
-  `mp3-in/`                 Eingang für MP3-Dateien
-  `mp3-out/`                Erkannte und sortierte Musik
-  `mp3-unknown/`            Nicht erkannte Musik
-  `CDs/`                    Audio-CD-Import
-  `DVDs/`                   DVD-Import
-  `CAM/`                    Kamera-Import
-  `snapshot/`               Sicherungen
-  `snapshot-import/`        Wiederherzustellende Sicherungen
-  `convert-2-mp3/`          MP3-Konvertierung
-  `convert-2-mp4/`          MP4-Konvertierung
-  `convert-2-3d/`           3D-Videokonvertierung
-  `convert-2-x265/`         H.265-Konvertierung
-  `mp4-to-monochrome/`      Schwarzweiß-Videokonvertierung
-  `mp4-to-jpg/`             Einzelbilder aus Videos
-  `10s-slices/`             Aufteilung von Videos in Abschnitte
-  `clean-filenames/`        Bereinigung von Dateinamen
-  `files2dir/`              Sortierung von Dateien in Einzelordner
-  `delete-from-ipfs/`       Zur Löschung vorgesehene IPFS-Daten
-  `logs/`                   Protokolldateien
+| Verzeichnis | Funktion |
+|---|---|
+| `data/live/` | Aktive Datensammlungen und sichtbare Sammlungen |
+| `data/online/` | Online-Archiv |
+| `data/offline/` | Offline-Archiv |
+| `friends/` | Freundesliste und Datenaustausch |
+| `friends/archive/` | Archivdaten von Freunden |
+| `friends/global/` | Zusammengeführte Freundesdaten |
+| `optical/CDs/` | Audio-CD-Import |
+| `optical/DVDs/` | DVD-Import |
+| `tools/10s-slices/` | Aufteilung von Videos in Abschnitte |
+| `tools/concat-mp4/` | Zusammenfügen von MP4-Dateien |
+| `tools/convert-2-mp3/` | Audio-Konvertierung |
+| `tools/convert-2-mp4/` | MP4-Konvertierung |
+| `tools/convert-2-3d/` | 3D-Videokonvertierung |
+| `tools/convert-2-x265/` | H.265-Konvertierung |
+| `tools/mp4-to-jpg/` | Einzelbilder aus Videos |
+| `tools/mp4-to-monochrome/` | Schwarzweiß-Videokonvertierung |
+| `tools/files2dir/` | Dateien in Einzelordner sortieren |
+| `export/input/` | Eingehende Exportdaten |
+| `export/output/` | Fertig verarbeitete Exportdaten |
+| `import/` | Für die Verarbeitung vorgesehene Importe |
+| `import-failed/` | Fehlgeschlagene Importe und Wiederholungen |
+| `mp3-in/`, `mp3-out/`, `mp3-unknown/` | Musikimport, erkannte und nicht erkannte Titel |
+| `CAM/` | Kameraaufnahmen |
+| `snapshot/`, `snapshot-import/` | Sicherungen und Wiederherstellung |
+| `data-backups/` | Datensicherungen |
+| `randomPlay/` | Zufalls-Wiedergabelisten |
+| `logs/` | Protokolldateien |
+| `trash/` | Zurückgestellte bzw. zu bereinigende Dateien |
 
-Die Verzeichnisse werden bei Bedarf angelegt.
+Beim Start führt ToolIPFS eine Layout-Migration durch. Ältere Ordner wie `data-archive-online/`, `data-archive-offline/`, `exported/`, `CDs/` und `DVDs/` werden in die neue Struktur überführt. Bereits vorhandene Zielordner werden dabei zusammengeführt; vorhandene Dateien sollen nicht überschrieben werden.
 
 ## 5. Konfiguration
 
@@ -239,6 +232,8 @@ Hinweise:
   `importRetries`        Anzahl der Importwiederholungen
   `importRetryMinutes`   Wartezeit zwischen Wiederholungen
   `unknownKeepDays`      Aufbewahrungsdauer nicht erkannter Musik
+  `convertMp4ToMp3`      MP3 aus importierten MP4-Dateien erzeugen
+  `makeOutputShow`       Bilder-Show mit MP3-Ton verbinden
 
 Für `autoimport_CD` gelten die Werte `0` (kein automatischer Import),
 `1` (Audio-CD importieren) und `2` (Audio-CD erkennen und importieren).
@@ -253,9 +248,10 @@ Für `autoimport_CD` gelten die Werte `0` (kein automatischer Import),
   `ytMaxSleepInterval`    Obere Grenze der Pause zwischen Videos
   `ytPlayerClient`        Verwendeter YouTube-Player-Client
   `fetchListHiddenDirs`   Versteckte Suchverzeichnisse berücksichtigen
+  `ytdlpUpdateHours`      Prüfintervall für yt-dlp in Stunden
+  `ytdlpDeno`             Deno bei fehlender JavaScript-Laufzeit installieren
 
-Bei Downloadproblemen kann ein anderer Wert für `ytPlayerClient`
-ausprobiert werden.
+Bei Downloadproblemen kann ein anderer Wert für `ytPlayerClient` ausprobiert werden. Ein leerer Wert überlässt die Auswahl der Player-Clients yt-dlp. `ytdlpUpdateHours:0` schaltet die regelmäßige Versionsprüfung aus. `ytdlpDeno:1` erlaubt die Installation von Deno, wenn keine geeignete Laufzeit vorhanden ist. yt-dlp wird von GitHub bezogen; die SHA-256-Prüfsumme wird vor der Installation geprüft. Mit `ripfsd.sh ytdlp-update` lässt sich die Aktualisierung manuell starten.
 
 ### 5.5 Freunde und Datenaustausch
 
@@ -313,6 +309,8 @@ automatische Geräteauswahl verwendet wird.
   `mirrorLevel`         Maximale Linktiefe
   `mirrorMaxGB`         Maximale Downloadgröße
   `mirrorMaxHours`      Maximale Spiegeldauer
+  `duckdnsToken`        DuckDNS-Zugriffstoken
+  `duckdnsDomain`       DuckDNS-Domain(s), ohne `.duckdns.org`
 
 Bei den Spiegelungsgrenzen bedeutet `0`, dass keine entsprechende Grenze
 gesetzt wird.
@@ -326,8 +324,9 @@ gesetzt wird.
   `updateBranch`     GitHub-Branch
   `updateFile`       Name der Programmdatei
 
-`updateInterval:0` deaktiviert die automatische Aktualisierung; `1`
-prüft stündlich, `24` täglich.
+`updateInterval:0` deaktiviert die automatische Aktualisierung; `1` prüft stündlich, `24` täglich. Die neue Version wird vor dem Austausch auf Bash-Syntax und Versions-Selbsttest geprüft. Die bisherige Fassung wird in `script-backups/` gesichert; die letzten fünf Sicherungen bleiben erhalten.
+
+Die laufende Versionsnummer wird in `../music/version.txt` abgelegt.
 
 ## 6. Automatik und Steuerung
 
@@ -484,17 +483,17 @@ Zusatz `-color` umbenannt. Die Schwarzweißversion erhält den Zusatz
 
   Verzeichnis            Funktion
   ---------------------- --------------------------------------
-  `convert-2-mp3/`       Audio aus Medien konvertieren
-  `convert-2-mp4/`       MP4-Konvertierung
-  `convert-2-3d/`        3D-Videokonvertierung
-  `convert-2-x265/`      H.265-Konvertierung
-  `mp4-to-monochrome/`   Schwarzweißvideo
-  `mp4-to-jpg/`          Einzelbilder aus Videos
-  `10s-slices/`          Aufteilung in 10-Sekunden-Abschnitte
+  `tools/convert-2-mp3/`       Audio aus Medien konvertieren
+  `tools/convert-2-mp4/`       MP4-Konvertierung
+  `tools/convert-2-3d/`        3D-Videokonvertierung
+  `tools/convert-2-x265/`      H.265-Konvertierung
+  `tools/mp4-to-monochrome/`   Schwarzweißvideo
+  `tools/mp4-to-jpg/`          Einzelbilder aus Videos
+  `tools/10s-slices/`          Aufteilung in 10-Sekunden-Abschnitte
 
 ### 9.4 MP4 in JPG-Bilder umwandeln
 
-MP4-Dateien in `mp4-to-jpg/` werden in einzelne JPG-Bilder umgewandelt.
+MP4-Dateien in `tools/mp4-to-jpg/` werden in einzelne JPG-Bilder umgewandelt.
 Es wird ein Bild pro zehn Sekunden erzeugt. Die Bilder werden in einem
 Unterverzeichnis mit dem Namen der ursprünglichen Videodatei
 gespeichert.
@@ -572,8 +571,7 @@ ob die Eingabedaten gesichert sind.
 
 ## 12. Freunde und Datenaustausch
 
-Die Freundesliste liegt unter `../music/friends.txt`. Daten anderer
-Teilnehmer werden in `friends-archive/` gesammelt.
+Die Freundesliste liegt unter `../music/friends/friends.txt`. Daten anderer Teilnehmer werden unter `../music/friends/archive/` gesammelt; zusammengeführte Daten liegen in `../music/friends/global/`.
 
 Je nach Einstellung können Daten importiert, exportiert oder mit einem
 Archiv verknüpft werden. Die maximale Datenmenge pro Freund wird über
@@ -631,7 +629,15 @@ ripfsd.sh update
 Die Prüfung wird unabhängig vom eingestellten Aktualisierungsintervall
 ausgeführt.
 
-### 14.5 Symbolizer verwenden
+### 14.5 yt-dlp aktualisieren
+
+```bash
+ripfsd.sh ytdlp-update
+```
+
+Der Befehl installiert bzw. aktualisiert yt-dlp von GitHub. Falls keine geeignete JavaScript-Laufzeit vorhanden ist und `ytdlpDeno:1` gesetzt ist, kann zusätzlich Deno installiert werden. Die Prüfsumme des Downloads wird vor der Installation kontrolliert.
+
+### 14.6 Symbolizer verwenden
 
 Allgemeine Syntax:
 
@@ -896,7 +902,7 @@ Sicherungen prüfen.
 Größenbegrenzung zu niedrig.
 
 ``` bash
-cat ../music/friends.txt
+cat ../music/friends/friends.txt
 ```
 
 `shareFriends`, `shareData`, `dailySyncFriends`, `handleFriendsData` und
@@ -987,4 +993,9 @@ df -h
 
 ------------------------------------------------------------------------
 
-*ToolIPFS – Anwenderhandbuch | Hintergrunddienst: ripfsd.sh | Version 1.12.12*
+*ToolIPFS – Anwenderhandbuch | Hintergrunddienst: `ripfsd.sh` | Version 1.12.12*
+
+
+---
+
+**Versionsstand dieser Ausgabe:** 1.12.28 (GitHub-Hauptzweig `main`, geprüft am 18.12.2026). Grundlage sind der aktuelle Quelltext von `ripfsd.sh` und die darin enthaltenen Standardwerte und Bedienkommandos. Die Pfade in diesem Handbuch bleiben entsprechend der Vorgabe relativ als `../music/` dargestellt.
