@@ -46,7 +46,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.26
+RIPFSD_VERSION=1.12.27
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
@@ -288,8 +288,10 @@ ytSleepRequests:30
 ytSleepInterval:90
 ytMaxSleepInterval:180
 
-# yt-dlp player client (android, tv, web, ...); if YouTube blocks with "not a bot", try another one
-ytPlayerClient:android
+# yt-dlp player client (tv, web_safari, mweb, ...); empty (recommended): yt-dlp chooses its own clients.
+# "android" is blocked by YouTube (SABR: no formats) - if a set client delivers no formats, the download is
+# repeated once with the default clients.
+ytPlayerClient:
 
 # yt-dlp is installed from GitHub (~/.local/bin/yt-dlp, SHA-256 checked) and kept up to date.
 # check for a newer version every N hours (0: only install when missing, never update)
@@ -2447,21 +2449,32 @@ job_yt_fetch() (      # jede Minute (7.sh)
 	sreq=$(cfgv ytSleepRequests | tr -dc '0-9');    sreq=$((10#${sreq:-30}))
 	smin=$(cfgv ytSleepInterval | tr -dc '0-9');    smin=$((10#${smin:-90}))
 	smax=$(cfgv ytMaxSleepInterval | tr -dc '0-9'); smax=$((10#${smax:-180})); [ "$smax" -ge "$smin" ] || smax=$smin
-	client=$(cfgv ytPlayerClient | tr -dc 'A-Za-z0-9_,'); client=${client:-android}
+	client=$(cfgv ytPlayerClient | tr -dc 'A-Za-z0-9_,')       # leer = Standard-Clients von yt-dlp (empfohlen)
 	read -ra jsa <<< "$(ytdlp_js_args)"          # JavaScript-Laufzeit für YouTube (deno ist Standard; sonst bun/node/quickjs)
+	ytcall() {   # $1 = Player-Client (leer = Standard von yt-dlp); Ausgabe zusätzlich nach $RUN/yt.cur
+		local ea=(); [ -n "$1" ] && ea=(--extractor-args "youtube:player_client=$1")
+		"$YTDLP" "${jsa[@]}" "ytsearch${hits}:${term}" \
+			-f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" \
+			--merge-output-format mp4 --recode-video mp4 --no-playlist --age-limit 0 \
+			--download-archive "$MUSIC/doneFile.log" --ignore-errors \
+			"${ea[@]}" \
+			--max-downloads "$hits" --sleep-requests "$sreq" --sleep-interval "$smin" --max-sleep-interval "$smax" \
+			--retries 5 2>&1 | tee "$RUN/yt.cur"
+		return "${PIPESTATUS[0]}"
+	}
 	while IFS= read -r search; do
 		[ -n "$search" ] || continue
 		automation_on || { log "Automatik aus - YouTube-Download abgebrochen"; break; }
 		term=${search//+/ }
 		touch "$YF"
-		"$YTDLP" "${jsa[@]}" "ytsearch${hits}:${term}" \
-			-f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" \
-			--merge-output-format mp4 --recode-video mp4 --no-playlist --age-limit 0 \
-			--download-archive "$MUSIC/doneFile.log" --ignore-errors \
-			--extractor-args "youtube:player_client=$client" \
-			--max-downloads "$hits" --sleep-requests "$sreq" --sleep-interval "$smin" --max-sleep-interval "$smax" \
-			--retries 5
-		rc=$?
+		ytcall "$client"; rc=$?
+		# Der Player-Client android (und andere) liefert bei YouTube oft keine Formate mehr (SABR: "Only images are available",
+		# "Requested format is not available"). Dann einmal mit den Standard-Clients von yt-dlp wiederholen.
+		if [ -n "$client" ] && grep -qE 'Requested format is not available|Only images are available|SABR' "$RUN/yt.cur" 2>/dev/null; then
+			log "yt-dlp: player_client=$client liefert keine Formate - neuer Versuch mit den Standard-Clients (ytPlayerClient leer lassen)"
+			ytcall ""; rc=$?
+		fi
+		rm -f "$RUN/yt.cur"
 		[ "$rc" -eq 0 ] || [ "$rc" -eq 101 ] || log "yt-dlp: Probleme bei '$term' (rc=$rc)"      # 101 = Höchstzahl erreicht (normal)
 		find "$MUSIC/.import/" -type f -regextype posix-extended -iregex '.*\.f[0-9]+(-[A-Za-z0-9]+)?\.[A-Za-z0-9]+' -delete
 		rm -f "$YF"
