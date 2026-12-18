@@ -46,7 +46,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.27
+RIPFSD_VERSION=1.12.28
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
@@ -2454,7 +2454,7 @@ job_yt_fetch() (      # jede Minute (7.sh)
 	ytcall() {   # $1 = Player-Client (leer = Standard von yt-dlp); Ausgabe zusätzlich nach $RUN/yt.cur
 		local ea=(); [ -n "$1" ] && ea=(--extractor-args "youtube:player_client=$1")
 		"$YTDLP" "${jsa[@]}" "ytsearch${hits}:${term}" \
-			-f "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best" \
+			-f "bv*+ba/b" \
 			--merge-output-format mp4 --recode-video mp4 --no-playlist --age-limit 0 \
 			--download-archive "$MUSIC/doneFile.log" --ignore-errors \
 			"${ea[@]}" \
