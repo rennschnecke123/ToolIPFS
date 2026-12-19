@@ -1,1001 +1,709 @@
 # ToolIPFS – Anwenderhandbuch
 
-**Version:** 1.12.28\
-**Betriebssystem:** Linux\
-**Hauptverzeichnis:** `../music/`  
-**Konfigurationsdatei:** `../music/ripfs.conf`
+**Version:** 1.12.28  
+**Stand:** 19. Dezember 2026  
+**Betriebssystem:** Linux  
+**Arbeitsverzeichnis in dieser Dokumentation:** `../music/`  
+**Konfiguration:** `../music/ripfs.conf`
 
-Diese Anleitung beschreibt die Gesamtsoftware ToolIPFS, ihre Funktionen,
-die Medienverwaltung, die Konfiguration und die Fehlersuche. Der
-Hintergrunddienst der Software heißt `ripfsd.sh`. Die Anleitung richtet
-sich an Anwender und enthält keine Code- oder Entwicklungsanalyse.
+ToolIPFS ist die Gesamtsoftware. `ripfsd.sh` ist der zentrale Hintergrunddienst und zugleich das Bedienprogramm für einzelne Aufgaben. Dieses Handbuch beschreibt die Bedienung anhand des aktuellen Quellstands von `ripfsd.sh` (Version 1.12.28).
+
+> **Wichtiger Hinweis zu Pfaden:** Alle Datenpfade werden in diesem Handbuch relativ zum ToolIPFS-Arbeitsverzeichnis als `../music/...` angegeben. Das ist eine Dokumentations-Schreibweise. Der Daemon verwendet intern den konfigurierten Benutzerpfad unter `.ipfs/music/`. Bei Cron- und Autostart-Aufrufen sollte deshalb nicht mit relativen Shell-Pfaden für Protokolle gearbeitet werden.
 
 ## Inhaltsverzeichnis
 
-1.  Überblick
-2.  Voraussetzungen
-3.  Installation und erster Start
-4.  Verzeichnisstruktur
-5.  Konfiguration
-6.  Automatik und Steuerung
-7.  Medien importieren und verwalten
-8.  Musikverwaltung und Audiowiedergabe
-9.  Videoverarbeitung
-10. IPFS-Archiv und Website
-11. Sicherung und Wiederherstellung
-12. Freunde und Datenaustausch
-13. Webseiten spiegeln
-14. Weitere Bedienbefehle
-15. Protokolle und Statuskontrolle
-16. Fehlersuche
+1. Überblick und Funktionsumfang
+2. Voraussetzungen
+3. Installation und erster Start
+4. Verzeichnisstruktur
+5. Konfiguration
+6. Daemon, Automatik und Zeitsteuerung
+7. Medienimport und YouTube
+8. Musik und Audio
+9. Videoverarbeitung
+10. IPFS-Archiv, Website und Wiederherstellung
+11. Freunde und Datenaustausch
+12. Webseiten spiegeln und DuckDNS
+13. Bedienbefehle
+14. Protokolle und Diagnose
+15. Fehlersuche
+16. Sicherheit und bewährte Vorgehensweisen
 
-------------------------------------------------------------------------
+---
 
-## 1. Überblick
+## 1. Überblick und Funktionsumfang
 
-ToolIPFS ist eine Linux-Software zur Verwaltung von Dateien und Medien
-mit Anbindung an das dezentrale IPFS-Netzwerk. Der Hintergrunddienst
-`ripfsd.sh` übernimmt dabei die laufende Verwaltung und Automatisierung.
+ToolIPFS verbindet lokale Medienverwaltung mit dem dezentralen IPFS-Netzwerk. Der Daemon `ripfsd.sh` überwacht Arbeitsordner, startet zeitgesteuerte Jobs und verwaltet Import, Archivierung, Wiedergabe, Sicherungen und Veröffentlichung.
 
-Zu den Funktionen gehören:
+Der aktuelle Quellstand enthält unter anderem:
 
--   Verwaltung und Überwachung des IPFS-Dienstes
--   Import und Archivierung von MP3- und MP4-Dateien
--   Erstellung von Musik- und Videoplaylisten
--   Zufällige Musikwiedergabe
--   Erkennung von Musiktiteln
--   Verarbeitung und Konvertierung von Videos
--   Veröffentlichung von Sammlungen als Website
--   Sicherungen und Wiederherstellung aus IPFS
--   Datenaustausch mit anderen IPFS-Nutzern
--   Spiegelung von Webseiten
--   Überwachung des verfügbaren Speicherplatzes
--   Aktualisierung des Programms
+- IPFS-Initialisierung und Gateway-Verwaltung
+- MP3- und MP4-Import sowie Medienkonvertierung
+- YouTube-Suche und Download über yt-dlp
+- CD-, DVD- und Kameraimport, sofern die jeweilige Hardware und Software vorhanden ist
+- Zufallswiedergabe mit mpg123
+- Videozusammenführung, Schwarzweiß-Konvertierung und 10-Sekunden-Slices
+- Erstellung und Pflege von IPFS-Listen und Website-Daten
+- Snapshots, Backups und Wiederherstellung
+- Freundeslisten und Datenaustausch
+- Spiegelung von Webseiten in IPFS
+- DuckDNS-Aktualisierung bei eingerichteten Zugangsdaten
+- Versionsprüfung und Aktualisierung des Daemons
 
-Die meisten Aufgaben laufen selbstständig im Hintergrund. Über die
-Konfigurationsdatei und vorgesehene Steuerdateien lässt sich festlegen,
-welche Funktionen aktiv sein sollen.
+Nicht jede Funktion ist automatisch aktiv. Viele Aufgaben benötigen passende Einstellungen in `../music/ripfs.conf` und vorhandene Eingabedateien.
 
 ## 2. Voraussetzungen
 
-Je nach genutzter Funktion werden verschiedene Programme benötigt.
+Die genaue Paketliste hängt davon ab, welche Funktionen genutzt werden.
 
-  Programm      Verwendung
-  ------------- ---------------------------------------
-  IPFS          Dezentrale Speicherung und Verteilung
-  Bash          Ausführung des Programms
-  rsync         Dateiübertragung und Synchronisierung
-  ffmpeg        Audio- und Videoverarbeitung
-  ffprobe       Ermittlung von Medieninformationen
-  ImageMagick   Bildverarbeitung
-  mpg123        Musikwiedergabe
-  yt-dlp        YouTube-Downloads
-  wget          Webseiten herunterladen
-  curl          Netzwerkzugriffe und Aktualisierungen
-  sudo          Ausführung bestimmter Systemaufgaben
-  motion        Kameraüberwachung, falls verwendet
-  songrec       Musikerkennung, falls verwendet
+| Programm | Verwendung |
+|---|---|
+| Bash | Ausführung des Daemons |
+| IPFS/Kubo | Dezentrale Speicherung, Gateway und Netzwerk |
+| rsync | Dateiübertragung und Synchronisierung |
+| ffmpeg / ffprobe | Audio- und Videoverarbeitung |
+| ImageMagick | Bildverarbeitung |
+| mpg123 | Musikwiedergabe |
+| yt-dlp | YouTube-Suche und Download |
+| Deno oder andere unterstützte JS-Laufzeit | YouTube-Unterstützung für yt-dlp |
+| wget, curl | Webabruf und Aktualisierungen |
+| flock | Schutz vor mehrfach gestarteten Daemon-Instanzen |
+| motion | Kameraüberwachung, falls verwendet |
+| songrec | Musikerkennung, falls verwendet |
+| alsa-utils | Audio-Diagnose und Mixer-Steuerung |
 
-Nicht jede Funktion benötigt sämtliche Programme. Fehlt eine benötigte
-Anwendung, kann die betreffende Funktion nicht ausgeführt werden. Andere
-Funktionen können davon unabhängig weiterarbeiten.
+Fehlt ein Programm, kann die davon abhängige Funktion ausfallen, während andere Bereiche weiterarbeiten.
 
 ## 3. Installation und erster Start
 
-### 3.1 Programm bereitstellen
+### 3.1 Daemon bereitstellen
 
-Die Datei `ripfsd.sh` auf dem Linux-System ablegen und ausführbar
-machen:
+Die Datei `ripfsd.sh` muss auf dem System liegen und ausführbar sein:
 
-``` bash
+```bash
 chmod +x ripfsd.sh
 ```
 
-Anschließend starten:
+Der Daemon wird ohne Unterbefehl gestartet:
 
-``` bash
+```bash
 ./ripfsd.sh
 ```
 
-Der tatsächliche Installationspfad kann abweichen.
+Alternativ kann der installierte Befehl `ripfsd.sh` verwendet werden, sofern sein Installationsverzeichnis im `PATH` liegt.
 
 ### 3.2 Erster Start
 
-Beim ersten Start wird das Arbeitsverzeichnis `../music/` angelegt.
-Die zentrale Konfigurationsdatei lautet:
+Beim Start legt ToolIPFS benötigte Arbeitsordner an, prüft die IPFS-Umgebung und erstellt `../music/ripfs.conf`, falls diese Datei noch nicht vorhanden ist. Eine vorhandene Konfiguration wird nicht durch die Standarddatei ersetzt.
 
-``` text
-../music/ripfs.conf
+Die laufende Versionsnummer wird nach `../music/version.txt` geschrieben.
+
+Beim Start werden ältere Verzeichnisnamen in die aktuelle Struktur überführt. Vor einem größeren Versionswechsel ist trotzdem eine Sicherung empfehlenswert.
+
+### 3.3 Autostart
+
+Ein systemweiter Cron-Eintrag kann den Daemon beim Systemstart ausführen:
+
+```cron
+@reboot /bin/ripfsd.sh
 ```
 
-Fehlt die Datei, wird eine Standardkonfiguration angelegt. Beim
-erstmaligen Anlegen der Konfiguration wird die automatische Verarbeitung
-zunächst angehalten. Die Einstellungen sollten daher vor dem regulären
-Betrieb überprüft werden.
+Der Pfad zur ausführbaren Daemon-Datei muss zur Installation passen. Die Protokolle werden vom Programm selbst unter `../music/logs/` geführt. Ein Cron-Eintrag sollte nicht mit einem relativen Logpfad arbeiten, da Cron kein bestimmtes Arbeitsverzeichnis garantiert.
 
-### 3.3 Automatischer Start
+### 3.4 Mehrfachstart verhindern
 
-Ein automatischer Start kann über einen Autostart- oder Cron-Eintrag
-eingerichtet werden. Beispiel:
-
-``` bash
-@reboot mkdir -p "../music/logs" && /bin/ripfsd.sh >> "../music/logs/ripfsd-boot.log" 2>&1
-```
-
-Der Programm-Pfad muss zum tatsächlichen Installationsort passen.
+Der Daemon verwendet eine Sperrdatei mit `flock`. Läuft bereits eine Instanz, wird ein zweiter Start abgewiesen. Das schützt vor parallelen Daemon-Prozessen.
 
 ## 4. Verzeichnisstruktur
 
-ToolIPFS verwendet eine überarbeitete, gegliederte Verzeichnisstruktur. Die folgenden Angaben beziehen sich auf das Arbeitsverzeichnis `../music/`.
+Die aktuelle Struktur gruppiert Daten nach Zweck:
 
-| Verzeichnis | Funktion |
+| Verzeichnis | Aufgabe |
 |---|---|
-| `data/live/` | Aktive Datensammlungen und sichtbare Sammlungen |
+| `data/live/` | Aktive und sichtbare Datensammlungen |
 | `data/online/` | Online-Archiv |
 | `data/offline/` | Offline-Archiv |
-| `friends/` | Freundesliste und Datenaustausch |
-| `friends/archive/` | Archivdaten von Freunden |
+| `friends/` | Freundesliste und Austauschdaten |
+| `friends/archive/` | Daten einzelner Freunde |
 | `friends/global/` | Zusammengeführte Freundesdaten |
-| `optical/CDs/` | Audio-CD-Import |
-| `optical/DVDs/` | DVD-Import |
-| `tools/10s-slices/` | Aufteilung von Videos in Abschnitte |
-| `tools/concat-mp4/` | Zusammenfügen von MP4-Dateien |
-| `tools/convert-2-mp3/` | Audio-Konvertierung |
+| `optical/CDs/` | Audio-CD-Arbeitsbereich |
+| `optical/DVDs/` | DVD-Arbeitsbereich |
+| `tools/10s-slices/` | MP4-Aufteilung in 10-Sekunden-Segmente |
+| `tools/concat-mp4/` | MP4-Dateien zusammenfügen |
+| `tools/convert-2-mp3/` | Audioextraktion bzw. MP3-Konvertierung |
 | `tools/convert-2-mp4/` | MP4-Konvertierung |
 | `tools/convert-2-3d/` | 3D-Videokonvertierung |
 | `tools/convert-2-x265/` | H.265-Konvertierung |
-| `tools/mp4-to-jpg/` | Einzelbilder aus Videos |
+| `tools/mp4-to-jpg/` | Einzelbilder aus MP4 erzeugen |
 | `tools/mp4-to-monochrome/` | Schwarzweiß-Videokonvertierung |
 | `tools/files2dir/` | Dateien in Einzelordner sortieren |
 | `export/input/` | Eingehende Exportdaten |
-| `export/output/` | Fertig verarbeitete Exportdaten |
-| `import/` | Für die Verarbeitung vorgesehene Importe |
-| `import-failed/` | Fehlgeschlagene Importe und Wiederholungen |
-| `mp3-in/`, `mp3-out/`, `mp3-unknown/` | Musikimport, erkannte und nicht erkannte Titel |
+| `export/output/` | Verarbeitete Exportdaten |
+| `import/` | Importaufträge |
+| `import-failed/` | Fehlgeschlagene oder unterbrochene Importe |
+| `mp3-in/` | Musik-Eingang |
+| `mp3-out/` | Erkannte und sortierte Musik |
+| `mp3-unknown/` | Nicht erkannte Musik |
 | `CAM/` | Kameraaufnahmen |
-| `snapshot/`, `snapshot-import/` | Sicherungen und Wiederherstellung |
+| `snapshot/` | Sicherungen |
+| `snapshot-import/` | Wiederherzustellende Sicherungen |
+| `randomPlay/` | Wiedergabelisten |
 | `data-backups/` | Datensicherungen |
-| `randomPlay/` | Zufalls-Wiedergabelisten |
-| `logs/` | Protokolldateien |
-| `trash/` | Zurückgestellte bzw. zu bereinigende Dateien |
+| `logs/` | Protokolle |
+| `trash/` | Zurückgestellte Dateien |
 
-Beim Start führt ToolIPFS eine Layout-Migration durch. Ältere Ordner wie `data-archive-online/`, `data-archive-offline/`, `exported/`, `CDs/` und `DVDs/` werden in die neue Struktur überführt. Bereits vorhandene Zielordner werden dabei zusammengeführt; vorhandene Dateien sollen nicht überschrieben werden.
+### 4.1 Automatische Migration
+
+Beim Start übernimmt der Daemon ältere Namen und Ordner, unter anderem:
+
+- `data/` nach `data/live/`
+- `data-archive-online/` nach `data/online/`
+- `data-archive-offline/` nach `data/offline/`
+- `CDs/` und `DVDs/` nach `optical/`
+- bisherige Video-Werkzeugordner nach `tools/`
+- `exported/` nach `export/output/`
+- `friends.txt`, `friends-archive/` und `global-archive/` nach `friends/`
+
+Wenn Zielordner bereits existieren, werden Inhalte zusammengeführt. Der Umzug ist auf das Vermeiden von Überschreibungen ausgelegt. Vor einer Migration sollte dennoch ein Backup vorhanden sein.
 
 ## 5. Konfiguration
 
-### 5.1 Konfigurationsdatei
+### 5.1 Aufbau
 
-Die zentrale Datei ist `../music/ripfs.conf`. Das Format lautet:
+Die Datei `../music/ripfs.conf` verwendet pro Einstellung eine Zeile im Format:
 
-``` text
-einstellung:wert
+```text
+schluessel:wert
 ```
 
-Beispiel:
+Zeilen, die mit `#` beginnen, sind Kommentare. Die Namen der Schlüssel müssen exakt stimmen. Doppelte Einträge sollten vermieden werden; der Daemon liest den ersten passenden Eintrag.
 
-``` text
-playRandomMusic:1
-```
+Vor Änderungen empfiehlt sich eine Kopie der Konfiguration.
 
-Kommentare beginnen mit `#`. Vor größeren Änderungen empfiehlt sich eine
-Kopie der Konfigurationsdatei. Die Schreibweise der Einstellungsnamen
-muss exakt stimmen. Doppelte Einträge sollten vermieden werden;
-verwendet wird der erste passende Eintrag.
+### 5.2 Betrieb und Speicher
 
-### 5.2 Allgemeine Einstellungen
+| Schlüssel | Bedeutung |
+|---|---|
+| `ipfs_online_at_startup` | Verbindung zum globalen IPFS-Netzwerk |
+| `start_rips_at_startup` | Automatik beim Start freigeben |
+| `restartEngine` | Automatik nach ausreichendem Speicherplatz wieder starten |
+| `maxSpace` | Grenze der Speicherbelegung in Prozent |
+| `gatewayLAN` | Gateway nur lokal oder im LAN erreichbar |
+| `worldWritable` | Dateiberechtigungen; `1` verwendet weitreichende Schreibrechte |
+| `updateInterval` | Prüfintervall für Daemon-Updates in Stunden |
+| `updateRepo` | GitHub-Repository für Updates |
+| `updateBranch` | GitHub-Branch |
+| `updateFile` | Programmdatei |
 
-  -----------------------------------------------------------------------
-  Einstellung                         Bedeutung
-  ----------------------------------- -----------------------------------
-  `ipfs_online_at_startup`            Verbindung zum globalen
-                                      IPFS-Netzwerk
+Wichtige Werte:
 
-  `start_rips_at_startup`             Automatische Verarbeitung beim
-                                      Start
+- `maxSpace:95` setzt die Speichergrenze auf 95 Prozent.
+- `maxSpace:0` oder ein leerer Wert deaktiviert die normale Speicherbereinigung und hält die Automatik an.
+- `gatewayLAN:0` bindet das Gateway an localhost.
+- `gatewayLAN:1` erlaubt den Zugriff aus dem lokalen Netzwerk.
+- `worldWritable:1` ist eine weitreichende Rechtevergabe. Nur einsetzen, wenn dies wirklich benötigt wird.
+- `updateInterval:0` deaktiviert regelmäßige Versionsprüfungen; `1` bedeutet stündlich, `24` täglich.
 
-  `restartEngine`                     Automatik nach ausreichendem
-                                      Speicherplatz wieder starten
+### 5.3 Import
 
-  `maxSpace`                          Maximale Speicherbelegung in
-                                      Prozent
+| Schlüssel | Zweck |
+|---|---|
+| `useOptical` | Optische Laufwerke berücksichtigen |
+| `autoimport_DVD` | DVD-Import |
+| `autoimport_CD` | Audio-CD-Erkennung bzw. Import |
+| `cam_on_at_startup` | Kameraüberwachung beim Start |
+| `autoimport_CAM` | Kameraaufnahmen automatisch importieren |
+| `importShazam` | erkannte Musik übernehmen |
+| `moveExported` | Exportdaten weiterverarbeiten |
+| `createMp3Sampler` | MP3-Sampler erstellen |
+| `importRetries` | Wiederholungen fehlgeschlagener Importe |
+| `importRetryMinutes` | Wartezeit zwischen Wiederholungen |
+| `unknownKeepDays` | Aufbewahrungsdauer unbekannter Musik |
+| `convertMp4ToMp3` | MP3 aus importierten MP4-Dateien erzeugen |
+| `makeOutputShow` | Bildershow mit MP3-Ton verbinden |
 
-  `gatewayLAN`                        IPFS-Gateway nur lokal oder im LAN
-                                      erreichbar
+Für `autoimport_CD` sind die dokumentierten Werte `0` (aus), `1` (Audio-CD importieren) und `2` (Audio-CD erkennen und importieren).
 
-  `worldWritable`                     Berechtigungen für Dateien und
-                                      Verzeichnisse
-  -----------------------------------------------------------------------
+### 5.4 YouTube und yt-dlp
 
-Hinweise:
+| Schlüssel | Zweck |
+|---|---|
+| `ytHits` | maximale Treffer je Suchbegriff |
+| `ytSleepRequests` | Pause zwischen Suchanfragen |
+| `ytSleepInterval` | untere Grenze der Pause zwischen Videos |
+| `ytMaxSleepInterval` | obere Grenze der Pause zwischen Videos |
+| `ytPlayerClient` | optionaler YouTube-Player-Client |
+| `fetchListHiddenDirs` | versteckte Suchlisten-Verzeichnisse berücksichtigen |
+| `ytdlpUpdateHours` | Prüfintervall für yt-dlp |
+| `ytdlpDeno` | Deno bei fehlender geeigneter JS-Laufzeit installieren |
 
--   `maxSpace:95`: Bei einer Belegung über 95 Prozent greift die
-    Speicherplatzverwaltung ein.
--   `maxSpace:0`: Deaktiviert die automatische Speicherbereinigung und
-    stoppt die Automatik.
--   `gatewayLAN:0`: Gateway auf den lokalen Rechner beschränken.
--   `gatewayLAN:1`: Erreichbarkeit über das lokale Netzwerk erlauben.
--   `worldWritable:1`: Weitreichende Schreibrechte. Nur verwenden, wenn
-    ausdrücklich benötigt.
+Die aktuelle Standardkonfiguration im Quelltext sieht unter anderem `ytHits:10`, `ytSleepRequests:30`, `ytSleepInterval:90`, `ytMaxSleepInterval:180`, `ytdlpUpdateHours:24` und `ytdlpDeno:1` vor.
 
-### 5.3 Import-Einstellungen
+Ein leerer `ytPlayerClient` überlässt die Auswahl yt-dlp. Wenn ein gesetzter Client keine Formate liefert, versucht der Daemon laut Quellkommentar einen erneuten Abruf mit Standard-Clients.
 
-  Einstellung            Bedeutung
-  ---------------------- ------------------------------------------
-  `useOptical`           CD/DVD-Laufwerk verwenden
-  `autoimport_DVD`       DVDs automatisch importieren
-  `autoimport_CD`        Audio-CDs importieren oder erkennen
-  `cam_on_at_startup`    Kameraüberwachung starten
-  `autoimport_CAM`       Kameraaufnahmen automatisch importieren
-  `importShazam`         Erkannte Musik importieren
-  `moveExported`         Exportierte Daten weiterverarbeiten
-  `createMp3Sampler`     Zufälligen MP3-Sampler erstellen
-  `importRetries`        Anzahl der Importwiederholungen
-  `importRetryMinutes`   Wartezeit zwischen Wiederholungen
-  `unknownKeepDays`      Aufbewahrungsdauer nicht erkannter Musik
-  `convertMp4ToMp3`      MP3 aus importierten MP4-Dateien erzeugen
-  `makeOutputShow`       Bilder-Show mit MP3-Ton verbinden
-
-Für `autoimport_CD` gelten die Werte `0` (kein automatischer Import),
-`1` (Audio-CD importieren) und `2` (Audio-CD erkennen und importieren).
-
-### 5.4 YouTube-Einstellungen
-
-  Einstellung             Bedeutung
-  ----------------------- ----------------------------------------------
-  `ytHits`                Maximale Treffer pro Suchbegriff
-  `ytSleepRequests`       Pause zwischen Suchanfragen
-  `ytSleepInterval`       Untere Grenze der Pause zwischen Videos
-  `ytMaxSleepInterval`    Obere Grenze der Pause zwischen Videos
-  `ytPlayerClient`        Verwendeter YouTube-Player-Client
-  `fetchListHiddenDirs`   Versteckte Suchverzeichnisse berücksichtigen
-  `ytdlpUpdateHours`      Prüfintervall für yt-dlp in Stunden
-  `ytdlpDeno`             Deno bei fehlender JavaScript-Laufzeit installieren
-
-Bei Downloadproblemen kann ein anderer Wert für `ytPlayerClient` ausprobiert werden. Ein leerer Wert überlässt die Auswahl der Player-Clients yt-dlp. `ytdlpUpdateHours:0` schaltet die regelmäßige Versionsprüfung aus. `ytdlpDeno:1` erlaubt die Installation von Deno, wenn keine geeignete Laufzeit vorhanden ist. yt-dlp wird von GitHub bezogen; die SHA-256-Prüfsumme wird vor der Installation geprüft. Mit `ripfsd.sh ytdlp-update` lässt sich die Aktualisierung manuell starten.
+yt-dlp wird aus dem GitHub-Projekt bezogen. Die SHA-256-Prüfsumme wird vor der Installation geprüft. Eine geeignete JavaScript-Laufzeit kann erforderlich sein; Deno kann über `ytdlpDeno:1` ergänzt werden.
 
 ### 5.5 Freunde und Datenaustausch
 
-  -----------------------------------------------------------------------
-  Einstellung                         Bedeutung
-  ----------------------------------- -----------------------------------
-  `randomFriends`                     Zufällige Freunde suchen
+| Schlüssel | Zweck |
+|---|---|
+| `randomFriends` | zufällige Freunde suchen, wenn die Liste leer ist |
+| `shareFriends` | Freundeslisten austauschen |
+| `shareData` | Archivdaten freigeben |
+| `dailySyncFriends` | tägliche Synchronisierung |
+| `handleFriendsData` | Umgang mit empfangenen Daten |
+| `maxFriendBytes` | Größenlimit je Freund |
+| `cleanFriendsData` | Daten bei Speicherknappheit zur Bereinigung vormerken |
 
-  `shareFriends`                      Freundeslisten weitergeben
+`handleFriendsData` steuert die Verarbeitungsart: `0` keine Verarbeitung, `1` importieren, `2` exportieren, `3` mit dem Archiv verknüpfen.
 
-  `shareData`                         Archivdaten freigeben
+Ein gesetztes `group` hat Vorrang vor `key`. Aus `group` wird ein MD5-basierter Schlüssel abgeleitet und als `key` in die Konfiguration geschrieben. Ein manueller Schlüssel muss dem zulässigen Zeichenformat entsprechen.
 
-  `dailySyncFriends`                  Tägliche Synchronisierung
+### 5.6 Audio
 
-  `handleFriendsData`                 Umgang mit Daten von Freunden
+| Schlüssel | Zweck |
+|---|---|
+| `playRandomMusic` | Zufallswiedergabe aktivieren |
+| `fillRandomList` | Wiedergabeliste automatisch füllen |
+| `audioOutput` | mpg123-Ausgabemodul |
+| `audioDevice` | konkretes Audiogerät |
+| `playerSudo` | Player mit sudo starten |
+| `audioVolume` | digitale Lautstärke |
+| `mixerControl` | ALSA-Mixer-Regler |
+| `mixerVolume` | Mixer-Lautstärke |
+| `mixerCard` | Soundkartennummer |
 
-  `maxFriendBytes`                    Maximale Datenmenge pro Freund
+Leere Werte bei `audioOutput` und `audioDevice` lassen die automatische Geräteauswahl zu.
 
-  `cleanFriendsData`                  Freundesdaten bei Speicherknappheit
-                                      zur Bereinigung vormerken
-  -----------------------------------------------------------------------
+### 5.7 Website, Spiegelung und DNS
 
-`handleFriendsData`: `0` = keine Verarbeitung, `1` = importieren, `2` =
-exportieren, `3` = mit dem Archiv verknüpfen.
+| Schlüssel | Zweck |
+|---|---|
+| `showArchiveOnline` | Online-Archiv auf der Website anzeigen |
+| `autoSnapshot` | automatische Sicherungen |
+| `iconCid` | IPFS-CID des Website-Symbols |
+| `jsCid` | IPFS-CID der JavaScript-Dateien |
+| `notesCid` | IPFS-CID der Grafikdatei |
+| `mirrorURL` | URL für eine automatische Spiegelung |
+| `mirrorLevel` | maximale Linktiefe |
+| `mirrorMaxGB` | maximale Downloadgröße |
+| `mirrorMaxHours` | maximale Laufzeit |
+| `duckdnsToken` | DuckDNS-Zugriffstoken |
+| `duckdnsDomain` | Domainnamen ohne `.duckdns.org` |
 
-### 5.6 Musik- und Audioeinstellungen
+**Wichtig:** Der aktuelle Daemon-Quelltext dokumentiert `mirrorURL` als Konfigurationsschlüssel für die automatische Spiegelung. `mirrorIPNS` wird im bestehenden README erwähnt, ist aber im aktuellen Kommentarblock des Daemons nicht als unterstützter Konfigurationsschlüssel aufgeführt. Verlasse dich deshalb nicht auf `mirrorIPNS`, solange der Quelltext dies nicht ausdrücklich bestätigt.
 
-  Einstellung         Bedeutung
-  ------------------- -------------------------------
-  `playRandomMusic`   Zufallswiedergabe einschalten
-  `fillRandomList`    Playlist automatisch füllen
-  `audioOutput`       Audio-Ausgabemodul
-  `audioDevice`       Konkretes Audiogerät
-  `playerSudo`        Player mit sudo starten
-  `audioVolume`       Digitale Lautstärke
-  `audioRemote`       Live-Lautstärkeregelung
-  `mixerControl`      Name des ALSA-Mixer-Reglers
-  `mixerVolume`       Lautstärke des Mixer-Reglers
-  `mixerCard`         Nummer der Soundkarte
+## 6. Daemon, Automatik und Zeitsteuerung
 
-Leere Werte bei `audioOutput` und `audioDevice` bedeuten, dass die
-automatische Geräteauswahl verwendet wird.
+### 6.1 Automatik-Schalter
 
-### 5.7 Website und Sicherungen
+Die Datei `ipfs-urls.delete-this-file-2-START-AUTOMATION` im Arbeitsverzeichnis bedeutet: Automatik AUS, solange sie existiert. Wird sie entfernt, ist die Automatik grundsätzlich wieder freigegeben.
 
-  Einstellung           Bedeutung
-  --------------------- -------------------------------------------------------
-  `showArchiveOnline`   Archiv auf der Website anzeigen
-  `autoSnapshot`        Automatische Sicherungen
-  `iconCid`             IPFS-Adresse des Website-Symbols
-  `jsCid`               IPFS-Adresse der JavaScript-Dateien
-  `notesCid`            IPFS-Adresse der Grafikdatei
-  `mirrorURL`           Adresse einer zu spiegelnden Website
-  `mirrorIPNS`          IPNS-Adresse oder Domain einer zu spiegelnden Website
-  `mirrorLevel`         Maximale Linktiefe
-  `mirrorMaxGB`         Maximale Downloadgröße
-  `mirrorMaxHours`      Maximale Spiegeldauer
-  `duckdnsToken`        DuckDNS-Zugriffstoken
-  `duckdnsDomain`       DuckDNS-Domain(s), ohne `.duckdns.org`
+Die Datei `ipfs-urls.delete-this-file-2-STOP-AUTOMATION` wird vom Daemon für die Betriebssteuerung verwendet. Diese Dateien sind Steuerdateien und sollten nicht versehentlich gelöscht oder umbenannt werden.
 
-Bei den Spiegelungsgrenzen bedeutet `0`, dass keine entsprechende Grenze
-gesetzt wird.
+### 6.2 Zeitsteuerung
 
-### 5.8 Aktualisierung
+Der Daemon prüft im laufenden Betrieb regelmäßig Aufgaben. Der Quelltext ordnet Aufgaben unter anderem diesen Intervallen zu:
 
-  Einstellung        Bedeutung
-  ------------------ -----------------------------------------------
-  `updateInterval`   Abstand zwischen Versionsprüfungen in Stunden
-  `updateRepo`       GitHub-Repository
-  `updateBranch`     GitHub-Branch
-  `updateFile`       Name der Programmdatei
+| Intervall | Beispiele aus dem Scheduler |
+|---|---|
+| Jede Minute | Importvorbereitung, Wiedergabeliste, Videojobs, Kamera- und Medienjobs |
+| Alle 5 Minuten | Speicherverwaltung, Dateisortierung, MP4-Zusammenführung, Snapshot-Import, Export, Spiegelung |
+| Alle 15 Minuten | Wiederholungsimporte, DuckDNS, Musikerkennung, Freundesjobs und Listenpflege |
+| Stündlich | Archiv- und Backupjobs, Updateprüfung, yt-dlp, Website-Ressourcen |
+| Täglich um 00:00 | Systempflege und tägliche Freundes-Synchronisierung |
 
-`updateInterval:0` deaktiviert die automatische Aktualisierung; `1` prüft stündlich, `24` täglich. Die neue Version wird vor dem Austausch auf Bash-Syntax und Versions-Selbsttest geprüft. Die bisherige Fassung wird in `script-backups/` gesichert; die letzten fünf Sicherungen bleiben erhalten.
+Nicht jeder Job führt bei jedem Durchlauf Arbeit aus. Meist müssen passende Eingabedateien oder aktivierte Einstellungen vorhanden sein.
 
-Die laufende Versionsnummer wird in `../music/version.txt` abgelegt.
+### 6.3 Job einzeln testen
 
-## 6. Automatik und Steuerung
+Der Daemon bietet einen Job-Aufruf für Tests:
 
-Das Programm führt Aufgaben selbstständig aus. Hintergrundprozesse
-prüfen regelmäßig, ob neue Dateien oder Arbeitsaufträge vorhanden sind.
+```bash
+ripfsd.sh job <funktionsname>
+```
 
-### 6.1 Automatik starten und stoppen
+Nur Funktionsnamen verwenden, die im aktuellen Script vorhanden sind. Dieser Aufruf ist für Diagnose und Wartung gedacht.
 
-Die Datei `ipfs-urls.delete-this-file-2-START-AUTOMATION` im
-Arbeitsverzeichnis schaltet die Automatik aus, wenn sie vorhanden ist.
-Wird sie entfernt, ist die Automatik grundsätzlich wieder freigegeben.
-
-Die Datei `ipfs-urls.delete-this-file-2-STOP-AUTOMATION` wird vom
-Programm zur Steuerung des Betriebszustands verwendet.
-
-### 6.2 Regelmäßige Aufgaben
-
-  -----------------------------------------------------------------------
-  Intervall                           Beispiele
-  ----------------------------------- -----------------------------------
-  Jede Minute                         Wiedergabeliste, Import,
-                                      Konvertierungen, Dateiverarbeitung
-
-  Alle 5 Minuten                      Speicherverwaltung, Archivaufgaben,
-                                      Videozusammenführung
-
-  Alle 15 Minuten                     Wiederholungsimporte,
-                                      Musikerkennung, Freundesabgleich
-
-  Stündlich                           Archivierung, Veröffentlichung,
-                                      Sicherungen, Aktualisierung
-
-  Täglich um 00:00 Uhr                Systemaktualisierung und täglicher
-                                      Abgleich
-  -----------------------------------------------------------------------
-
-Welche Aufgabe tatsächlich läuft, hängt von der Konfiguration und den
-vorhandenen Eingabedateien ab.
-
-## 7. Medien importieren und verwalten
+## 7. Medienimport und YouTube
 
 ### 7.1 Allgemeiner Import
 
-Dateien werden in die vorgesehenen Importverzeichnisse gelegt.
-Anschließend werden sie je nach Funktion automatisch sortiert,
-verarbeitet und in IPFS abgelegt.
+Dateien werden in die vorgesehenen Eingangsordner gelegt. Der Daemon bereitet sie vor und startet die Verarbeitung, sofern die Automatik freigegeben ist.
 
-Der temporäre Importbereich ist `../music/.import/`.
-Fehlgeschlagene oder unterbrochene Importe werden in `import-failed/`
-abgelegt.
+Der temporäre Arbeitsbereich ist `../music/.import/`. Unterbrochene oder fehlgeschlagene Vorgänge werden in `../music/import-failed/` gesichert bzw. für Wiederholungen vorgemerkt.
 
-### 7.2 MP3-Dateien
+### 7.2 MP3
 
--   `mp3-in/`: Eingang für Musik
--   `mp3-out/`: erkannte und sortierte Musik
--   `mp3-unknown/`: nicht erkannte Musik
+- `mp3-in/`: Eingang
+- `mp3-out/`: erkannte und sortierte Titel
+- `mp3-unknown/`: nicht erkannte Titel
 
-Erfolgreich erkannte Titel werden nach Interpret und Titel sortiert.
-Nicht erkannte Dateien bleiben zunächst erhalten.
+Nicht erkannte Dateien sollten geprüft werden, bevor sie manuell gelöscht werden.
 
-### 7.3 YouTube-Import
+### 7.3 YouTube
 
-Suchbegriffe werden aus den vorgesehenen Suchlisten zusammengestellt.
-Die Verarbeitung erfolgt schrittweise. Trefferzahl und Wartezeiten
-lassen sich über die YouTube-Einstellungen anpassen.
+Die Suchbegriffe werden aus den vorgesehenen Suchlisten unter dem Datenbereich gebildet. Die Abrufe erfolgen schrittweise mit Wartezeiten. Die Anzahl der Treffer und die Pausen werden über die YouTube-Schlüssel in `ripfs.conf` geregelt.
 
-### 7.4 CD- und DVD-Import
-
-Voraussetzungen sind ein vorhandenes optisches Laufwerk, ein eingelegter
-Datenträger, `useOptical:1` und eine passende aktivierte Importoption.
-
-### 7.5 Kamera-Import
-
-Die Kameraüberwachung kann über `motion` gestartet werden. Aufnahmen
-werden zunächst in `CAM/` gesammelt und bei `autoimport_CAM:1`
-anschließend in das Importverzeichnis verschoben.
-
-## 8. Musikverwaltung und Audiowiedergabe
-
-### 8.1 Zufallswiedergabe
-
-Die Zufallswiedergabe wird über folgende Einstellungen gesteuert:
-
-``` text
-playRandomMusic:1
-fillRandomList:1
-```
-
-Die Wiedergabeliste wird aus verfügbaren Audio-Playlisten in `data/`
-zusammengestellt. Die Wiedergabe erfolgt mit `mpg123`.
-
-### 8.2 Lautstärke anzeigen
-
-``` bash
-ripfsd.sh volume
-ripfsd.sh volume show
-```
-
-### 8.3 Lautstärke einstellen
-
-``` bash
-ripfsd.sh volume 60
-ripfsd.sh volume +5
-ripfsd.sh volume -10
-```
-
-Die Lautstärke wird auf 0 bis 100 Prozent begrenzt. Bei digitaler
-Lautstärkeregelung wirkt die Änderung ab dem nächsten Titel. Bei
-Verwendung eines ALSA-Mixers wirkt sie unmittelbar.
-
-### 8.4 Audio-Geräte automatisch suchen und testen
-
-``` bash
-ripfsd.sh audio-autoconf
-ripfsd.sh audio-test
-```
-
-Die Diagnose zeigt unter anderem erkannte Soundkarten, Audiogeräte,
-belegte Geräte und verfügbare Player-Module.
-
-## 9. Videoverarbeitung
-
-### 9.1 Videos zusammenfügen
-
-``` bash
-ripfsd.sh mergemp4
-ripfsd.sh mergemp4 video1.mp4 video2.mp4
-ripfsd.sh mergemp4 video1.mp4 video2.mp4 ergebnis.mp4
-```
-
-Ohne Dateiangaben werden MP4-Dateien im aktuellen Verzeichnis in
-natürlicher Reihenfolge verarbeitet. Die Ausgabedatei heißt
-`output.mp4`.
-
-Optionen:
-
--   `--copy`: möglichst ohne Neukodierung zusammenfügen
--   `--encode`: Videos vereinheitlichen und neu kodieren
--   `--width N`: Zielbreite festlegen
--   `--height N`: Zielhöhe festlegen
--   `--fps N`: Bildrate festlegen
-
-### 9.2 Schwarzweißvideos
-
-``` bash
-ripfsd.sh monochrome
-```
-
-Die ursprüngliche Datei wird nach erfolgreicher Verarbeitung mit dem
-Zusatz `-color` umbenannt. Die Schwarzweißversion erhält den Zusatz
-`-monochrome`.
-
-### 9.3 Automatische Videoverarbeitung
-
-  Verzeichnis            Funktion
-  ---------------------- --------------------------------------
-  `tools/convert-2-mp3/`       Audio aus Medien konvertieren
-  `tools/convert-2-mp4/`       MP4-Konvertierung
-  `tools/convert-2-3d/`        3D-Videokonvertierung
-  `tools/convert-2-x265/`      H.265-Konvertierung
-  `tools/mp4-to-monochrome/`   Schwarzweißvideo
-  `tools/mp4-to-jpg/`          Einzelbilder aus Videos
-  `tools/10s-slices/`          Aufteilung in 10-Sekunden-Abschnitte
-
-### 9.4 MP4 in JPG-Bilder umwandeln
-
-MP4-Dateien in `tools/mp4-to-jpg/` werden in einzelne JPG-Bilder umgewandelt.
-Es wird ein Bild pro zehn Sekunden erzeugt. Die Bilder werden in einem
-Unterverzeichnis mit dem Namen der ursprünglichen Videodatei
-gespeichert.
-
-## 10. IPFS-Archiv und Website
-
-### 10.1 Medien in IPFS ablegen
-
-Das Programm überträgt vorbereitete Dateien in IPFS und erstellt eine
-Liste aus CID und ursprünglichem Dateipfad. Das Format lautet:
-
-``` text
-<CID>;<Pfad>
-```
-
-### 10.2 Website erstellen
-
-Aus den Sammlungen werden Audio- und Videoplaylisten sowie Website-Daten
-erzeugt. Die Website kann Sammlungsübersichten, Audio- und
-Videobereiche, Playlisten, Vorschaubilder und eine Archivübersicht
-enthalten. Die Veröffentlichung erfolgt über IPFS und IPNS.
-
-### 10.3 Website lokal aufrufen
-
-Die lokale Weiterleitungsdatei liegt unter
-`../music/ipfs-urls-local.html`. Das lokale Gateway ist
-standardmäßig über Port 8080 erreichbar:
-
-``` text
-http://localhost:8080
-```
-
-Die tatsächliche Erreichbarkeit hängt von der Gateway-Konfiguration ab.
-
-## 11. Sicherung und Wiederherstellung
-
-### 11.1 Sicherungsübersicht
-
-Sicherungen werden unter anderem im Verzeichnis `snapshot/` abgelegt.
-`autoSnapshot` steuert automatische Sicherungen:
-
--   `0`: keine automatische Sicherung
--   `1`: automatische Sicherung
--   `2`: automatische Sicherung mit zusätzlicher Bereinigung
-
-### 11.2 Wiederherstellung mit rebuild
-
-Für eine Wiederherstellung wird eine Datei `ipfs-urls.txt` benötigt.
-Jede Zeile enthält eine CID und den lokalen Pfad:
-
-``` text
-<CID>;<Pfad>
-```
-
-Im Verzeichnis der Liste ausführen:
-
-``` bash
-ripfsd.sh rebuild
-```
-
-Das Programm lädt die Inhalte aus IPFS herunter und stellt die
-Verzeichnisstruktur wieder her. Bereits vorhandene Dateien werden nicht
-überschrieben.
-
-### 11.3 Dateien in IPFS ablegen und Website erstellen
-
-``` bash
-ripfsd.sh move
-```
-
-Dieser Befehl verarbeitet `.import`, legt Dateien in IPFS ab und
-erstellt die zugehörigen Listen und Website-Daten. Quelldateien werden
-nach erfolgreicher Übertragung entfernt. Vorher sollte geprüft werden,
-ob die Eingabedaten gesichert sind.
-
-## 12. Freunde und Datenaustausch
-
-Die Freundesliste liegt unter `../music/friends/friends.txt`. Daten anderer Teilnehmer werden unter `../music/friends/archive/` gesammelt; zusammengeführte Daten liegen in `../music/friends/global/`.
-
-Je nach Einstellung können Daten importiert, exportiert oder mit einem
-Archiv verknüpft werden. Die maximale Datenmenge pro Freund wird über
-`maxFriendBytes` begrenzt. Die tägliche Synchronisierung wird über
-`dailySyncFriends` gesteuert.
-
-## 13. Webseiten spiegeln
-
-Eine Webseite kann heruntergeladen und anschließend in IPFS
-veröffentlicht werden.
-
-``` bash
-ripfsd.sh web2ipfs beispiel.de
-ripfsd.sh web2ipfs beispiel.de --silent
-ripfsd.sh web2ipfs beispiel.de --mirror
-```
-
-Alternativ können `mirrorURL` oder `mirrorIPNS` in der Konfiguration
-verwendet werden. Die automatische Spiegelung setzt voraus, dass die
-Automatik angehalten ist und `restartEngine` auf `0` oder leer steht.
-
-Linktiefe, Downloadgröße und Laufzeit lassen sich über die
-Spiegelungseinstellungen begrenzen.
-
-## 14. Weitere Bedienbefehle
-
-### 14.1 Version anzeigen
-
-``` bash
-ripfsd.sh version
-```
-
-### 14.2 CID einer Datei ermitteln
-
-``` bash
-ripfsd.sh cid datei.mp4
-```
-
-Die CID wird berechnet, ohne die Datei regulär in IPFS abzulegen.
-
-### 14.3 URL-Listen aktualisieren
-
-``` bash
-ripfsd.sh migrate-urls
-```
-
-Dieser Befehl vereinheitlicht vorhandene `ipfs-urls.txt`-Dateien.
-
-### 14.4 Aktualisierung sofort prüfen
-
-``` bash
-ripfsd.sh update
-```
-
-Die Prüfung wird unabhängig vom eingestellten Aktualisierungsintervall
-ausgeführt.
-
-### 14.5 yt-dlp aktualisieren
+Für die manuelle Aktualisierung:
 
 ```bash
 ripfsd.sh ytdlp-update
 ```
 
-Der Befehl installiert bzw. aktualisiert yt-dlp von GitHub. Falls keine geeignete JavaScript-Laufzeit vorhanden ist und `ytdlpDeno:1` gesetzt ist, kann zusätzlich Deno installiert werden. Die Prüfsumme des Downloads wird vor der Installation kontrolliert.
+Bei Problemen zuerst Version, JavaScript-Laufzeit, Netzwerkzugang und die yt-dlp-Protokolle prüfen. Ein anderer `ytPlayerClient` kann testweise helfen; ein leerer Wert lässt yt-dlp selbst wählen.
 
-### 14.6 Symbolizer verwenden
+### 7.4 CD, DVD und Kamera
+
+Optische Datenträger benötigen ein vorhandenes Laufwerk und aktivierte Optionen. Für die Kameraüberwachung wird `motion` benötigt. Die Kameraaufnahmen werden zunächst in `CAM/` gesammelt und können bei aktivierter Importoption weiterverarbeitet werden.
+
+## 8. Musik und Audio
+
+### 8.1 Zufallswiedergabe
+
+Die Wiedergabe nutzt `mpg123`. Die wichtigsten Einstellungen sind:
+
+```text
+playRandomMusic:1
+fillRandomList:1
+```
+
+Der Daemon sucht nach einer gültigen `audio.m3u`-Playlist im Bereich `randomPlay/`. Fehlt eine Playlist, wartet die Wiedergabe-Schleife und prüft später erneut.
+
+### 8.2 Lautstärke
+
+```bash
+ripfsd.sh volume
+ripfsd.sh volume show
+ripfsd.sh volume 60
+ripfsd.sh volume +5
+ripfsd.sh volume -10
+```
+
+Der Wert wird auf 0 bis 100 Prozent begrenzt. Ist `mixerControl` gesetzt, wird der ALSA-Mixer verwendet und die Änderung wirkt unmittelbar. Ohne Mixer-Konfiguration wird `audioVolume` für mpg123 geändert; die digitale Lautstärke wirkt ab dem nächsten Titel.
+
+### 8.3 Audiogeräte automatisch erkennen
+
+```bash
+ripfsd.sh audio-autoconf
+ripfsd.sh audio-test
+```
+
+`audio-autoconf` sucht nach einer funktionierenden Kombination aus Ausgabemodul und Audiogerät und trägt gefundene Werte in `ripfs.conf` ein. `audio-test` gibt Soundkarten, Geräte, belegte Ressourcen und verfügbare Player-Module aus und testet erkannte ALSA-Geräte.
+
+Für die Mixer-Steuerung wird `alsa-utils` benötigt. Bei fehlenden Audioberechtigungen kann die Benutzer-Gruppenzugehörigkeit relevant sein.
+
+## 9. Videoverarbeitung
+
+### 9.1 MP4 zusammenfügen
+
+```bash
+ripfsd.sh mergemp4
+ripfsd.sh mergemp4 video1.mp4 video2.mp4
+ripfsd.sh mergemp4 video1.mp4 video2.mp4 ergebnis.mp4
+```
+
+Ohne Dateiangaben werden MP4-Dateien im aktuellen Verzeichnis verarbeitet. Die Ausgabe heißt standardmäßig `output.mp4`.
+
+Je nach Aufruf bzw. unterstützter Option kann die Verarbeitung beeinflusst werden:
+
+- `--copy`: möglichst ohne Neukodierung zusammenfügen
+- `--encode`: neu kodieren und Eigenschaften vereinheitlichen
+- `--width N`: Zielbreite
+- `--height N`: Zielhöhe
+- `--fps N`: Bildrate
+
+### 9.2 Schwarzweiß
+
+```bash
+ripfsd.sh monochrome
+```
+
+Die Verarbeitung betrifft MP4-Dateien im aktuellen Verzeichnis. Nach erfolgreicher Verarbeitung werden Original und Schwarzweißfassung mit den Zusätzen `-color` und `-monochrome` unterschieden.
+
+### 9.3 Automatische Werkzeugordner
+
+Die Werkzeugordner liegen unter `tools/`. Dazu gehören MP4-Konvertierung, 3D-Konvertierung, H.265, MP4-zu-JPG und 10-Sekunden-Slices.
+
+Im Ordner `tools/mp4-to-jpg/` abgelegte MP4-Dateien werden in Einzelbilder umgewandelt. Der aktuelle Code erzeugt ein JPG pro zehn Sekunden und speichert die Bilder in einem Unterordner mit dem Videonamen.
+
+Im Ordner `tools/10s-slices/` werden ältere MP4-Eingaben in 10-Sekunden-Segmente aufgeteilt. Die Verarbeitung nutzt ffmpeg. Fehlgeschlagene Eingaben bleiben erhalten.
+
+## 10. IPFS-Archiv, Website und Wiederherstellung
+
+### 10.1 CID-Listen
+
+Die Listen verknüpfen eine IPFS-CID mit dem ursprünglichen lokalen Pfad. Das Format lautet:
+
+```text
+<CID>;<Pfad>
+```
+
+Eine CID identifiziert den Inhalt im IPFS-Netzwerk. Die lokale Liste hilft dabei, die ursprüngliche Verzeichnisstruktur wiederherzustellen.
+
+### 10.2 Dateien in IPFS ablegen
+
+```bash
+ripfsd.sh move
+```
+
+Der Befehl verarbeitet den vorgesehenen `.import`-Bereich, legt Dateien in IPFS ab und erzeugt Listen bzw. Website-Daten. Da erfolgreiche Verarbeitung Quelldaten verändern oder entfernen kann, müssen Eingabedaten vorher gesichert sein.
+
+### 10.3 Wiederherstellen
+
+Im Verzeichnis einer passenden `ipfs-urls.txt`-Liste:
+
+```bash
+ripfsd.sh rebuild
+```
+
+Der Daemon lädt referenzierte Inhalte aus IPFS und stellt die Verzeichnisstruktur wieder her. Bereits vorhandene Dateien sollen nicht überschrieben werden.
+
+### 10.4 Lokales Gateway
+
+Der lokale IPFS-Gateway-Port ist im aktuellen Script auf 8080 gesetzt. Bei `gatewayLAN:0` bindet er an localhost; bei `gatewayLAN:1` an alle IPv4-Schnittstellen.
+
+Beispiel für den lokalen Aufruf:
+
+```text
+http://localhost:8080
+```
+
+Wenn das Gateway im LAN erreichbar ist, sollte der Zugriff auf vertrauenswürdige lokale Netze begrenzt werden.
+
+## 11. Freunde und Datenaustausch
+
+Die Freundesliste liegt unter `../music/friends/friends.txt`. Daten einzelner Freunde werden unter `../music/friends/archive/` abgelegt; zusammengeführte Daten befinden sich unter `../music/friends/global/`.
+
+Der Umfang des Austauschs hängt von `shareFriends`, `shareData`, `dailySyncFriends`, `handleFriendsData` und `maxFriendBytes` ab. Vor dem Freigeben persönlicher Dateien sollte geprüft werden, welche Daten tatsächlich im Archiv landen.
+
+`group` kann verwendet werden, um ein nicht direkt sichtbares Unterverzeichnis für das verbreitete Archiv abzuleiten. Der aus `group` berechnete Schlüssel wird als `key` in der Konfiguration hinterlegt.
+
+## 12. Webseiten spiegeln und DuckDNS
+
+### 12.1 Webseiten spiegeln
+
+```bash
+ripfsd.sh web2ipfs beispiel.de
+ripfsd.sh web2ipfs beispiel.de --silent
+ripfsd.sh web2ipfs beispiel.de --mirror
+```
+
+Ohne Protokoll versucht das Programm zunächst HTTPS und danach HTTP. `--silent` reduziert die sichtbare wget-Ausgabe; Details stehen im Spiegelungsprotokoll. `--mirror` veröffentlicht die erzeugte CID unter dem IPNS-Namen dieses Knotens und aktualisiert die vorgesehenen lokalen Statusdateien.
+
+Die Grenzen werden über `mirrorLevel`, `mirrorMaxGB` und `mirrorMaxHours` gesteuert. Laut aktuellem Quellkommentar gelten Standardgrenzen, wenn die Werte leer sind; `0` bedeutet unbegrenzt. Unbegrenzte Spiegelungen können sehr viel Speicher und Bandbreite verbrauchen.
+
+Die automatische Spiegelung über `mirrorURL` ist an Betriebsbedingungen geknüpft: Automatik aus und `restartEngine` auf `0` oder leer. Nicht mit einem nicht bestätigten Schlüssel wie `mirrorIPNS` konfigurieren.
+
+### 12.2 DuckDNS
+
+DuckDNS wird nur verwendet, wenn sowohl `duckdnsToken` als auch `duckdnsDomain` gesetzt sind. Die Domain wird ohne `.duckdns.org` eingetragen; mehrere Domains können laut Quellkommentar durch Kommas getrennt werden. Der Daemon plant die Aktualisierung im 15-Minuten-Rhythmus.
+
+## 13. Bedienbefehle
+
+| Befehl | Funktion |
+|---|---|
+| `ripfsd.sh` | Daemon starten |
+| `ripfsd.sh version` | lokale Version anzeigen |
+| `ripfsd.sh volume [0-100\|+N\|-N\|show]` | Lautstärke anzeigen/ändern |
+| `ripfsd.sh audio-autoconf` | funktionierende Audioeinstellungen suchen |
+| `ripfsd.sh audio-test` | Audio-Geräte diagnostizieren |
+| `ripfsd.sh web2ipfs <URL\|Domain> [--silent] [--mirror]` | Website spiegeln |
+| `ripfsd.sh mergemp4 [Dateien...]` | MP4-Dateien zusammenfügen |
+| `ripfsd.sh monochrome` | MP4-Dateien im aktuellen Ordner monochrom verarbeiten |
+| `ripfsd.sh symbolizer <Quelle> <Ziel> [Modus] [Zeitlimit]` | Dateien synchronisieren/verknüpfen |
+| `ripfsd.sh cid <Datei>` | CID berechnen, ohne regulären Import |
+| `ripfsd.sh migrate-urls` | vorhandene URL-Listen vereinheitlichen |
+| `ripfsd.sh rebuild` | Inhalte aus CID-Liste wiederherstellen |
+| `ripfsd.sh move` | Importdaten in IPFS ablegen und Website-Daten erzeugen |
+| `ripfsd.sh update` | Updateprüfung sofort ausführen |
+| `ripfsd.sh ytdlp-update` | yt-dlp und ggf. Deno aktualisieren |
+| `ripfsd.sh job <Funktionsname>` | einzelnen Job testweise ausführen |
+
+### 13.1 Symbolizer-Modi
 
 Allgemeine Syntax:
 
-``` bash
+```bash
 ripfsd.sh symbolizer <Quelle> <Ziel> [Modus] [Zeitlimit]
 ```
 
-  -----------------------------------------------------------------------
-  Modus                               Funktion
-  ----------------------------------- -----------------------------------
-  `rsync`                             Dateien vom Quell- in das
-                                      Zielverzeichnis kopieren
+Im Quelltext dokumentierte Modi:
 
-  `archive`                           Dateien verschieben und im
-                                      Quellverzeichnis verknüpfen
-
-  `snap`                              Ziel an die Quelle angleichen
-
-  `rebuild`                           Vorhandene symbolische
-                                      Verknüpfungen wiederherstellen
-
-  `safe`                              Automatische Auswahl des
-                                      Arbeitsmodus
-
-  `blackhole`                         Dateien verschieben und symbolische
-                                      Verknüpfungen entfernen
-
-  `justLink`                          Verknüpfungen auf vorhandene
-                                      Zieldateien anlegen
-
-  `alternate`                         Arbeitsmodus abhängig von der
-                                      Speicherbelegung wählen
-  -----------------------------------------------------------------------
+| Modus | Bedeutung |
+|---|---|
+| `rsync` | Dateien vom Quell- zum Zielverzeichnis übertragen |
+| `archive` | Dateien verschieben und Quelle verknüpfen |
+| `snap` | Ziel an Quelle angleichen |
+| `rebuild` | symbolische Verknüpfungen wiederherstellen |
+| `safe` | Arbeitsmodus automatisch auswählen |
+| `blackhole` | Dateien verschieben und Verknüpfungen entfernen |
+| `justLink` | Verknüpfungen auf vorhandene Zieldateien anlegen |
+| `alternate` | Modus abhängig von der Speicherbelegung wählen |
 
 Beispiel:
 
-``` bash
-ripfsd.sh symbolizer /quelle /ziel rsync
+```bash
+ripfsd.sh symbolizer ../quelle ../ziel rsync
 ```
 
-Das Standard-Zeitlimit beträgt 3600 Sekunden. Besonders `archive`,
-`snap` und `blackhole` verändern Quelldaten. Vor der Verwendung Quelle
-und Ziel sorgfältig prüfen.
+Das Standard-Zeitlimit beträgt laut README 3600 Sekunden. Modi wie `archive`, `snap` und `blackhole` können Quelldaten verändern. Quelle und Ziel sorgfältig prüfen und vorab sichern.
 
-## 15. Protokolle und Statuskontrolle
+### 13.2 CID berechnen
+
+```bash
+ripfsd.sh cid video.mp4
+```
+
+Der Befehl verwendet `ipfs add --only-hash` bzw. die entsprechende aktuelle Aufrufvariante und legt die Datei nicht regulär in den lokalen IPFS-Store ab.
+
+## 14. Protokolle und Diagnose
 
 Die Protokolle befinden sich unter `../music/logs/`.
 
-  Protokoll              Inhalt
-  ---------------------- ------------------------
-  `ripfsd-boot.log`      Startmeldungen
-  `music.log`            Musikwiedergabe
-  `import_stage1.log`    Importvorbereitung
-  `import_run.log`       Importverarbeitung
-  `mirror_wget.log`      Download einer Website
-  `audio_autoconf.log`   Audio-Konfiguration
-  `duckdns.log`          DuckDNS-Aktualisierung
+| Datei | Inhalt |
+|---|---|
+| `ripfsd-boot.log` | Startmeldungen |
+| `music.log` | Musikwiedergabe |
+| `import_stage1.log` | Importvorbereitung |
+| `import_run.log` | Importverarbeitung |
+| `mirror_wget.log` | Webseitenabruf |
+| `audio_autoconf.log` | Audio-Autokonfiguration |
+| `duckdns.log` | DuckDNS-Aktualisierung |
 
 Letzte Meldungen anzeigen:
 
-``` bash
+```bash
 tail -n 50 ../music/logs/ripfsd-boot.log
 ```
 
 Ein Protokoll fortlaufend beobachten:
 
-``` bash
+```bash
 tail -f ../music/logs/music.log
 ```
 
-Bei Problemen zuerst das Protokoll der betroffenen Funktion prüfen.
+Für einen ersten Überblick:
 
-## 16. Fehlersuche
+```bash
+ripfsd.sh version
+pgrep -af ripfsd.sh
+df -h
+```
 
-Dieses Kapitel beschreibt typische Probleme, mögliche Ursachen und
-empfohlene Prüfschritte.
+## 15. Fehlersuche
 
-### 16.1 Programm startet nicht
+### 15.1 Daemon startet nicht
 
-**Mögliche Ursachen:** Programmdatei nicht ausführbar, falscher
-Installationspfad, fehlende Berechtigungen oder eine bereits laufende
-Instanz.
+Mögliche Ursachen: Datei nicht ausführbar, falscher Installationspfad, fehlende Berechtigungen oder bereits laufende Instanz.
 
-``` bash
+```bash
 chmod +x ripfsd.sh
 ripfsd.sh version
 pgrep -af ripfsd.sh
 ```
 
-Wenn bereits eine Instanz läuft, keine zweite starten.
+### 15.2 Konfiguration fehlt oder greift nicht
 
-### 16.2 Konfigurationsdatei fehlt
-
-**Symptom:** Einstellungen werden nicht übernommen oder das Programm
-arbeitet mit Standardwerten.
-
-``` bash
+```bash
 ls -l ../music/ripfs.conf
-```
-
-Fehlt die Datei, das Programm einmal starten, damit die
-Standardkonfiguration angelegt werden kann. Anschließend die gewünschten
-Einstellungen prüfen.
-
-### 16.3 Falsche Konfiguration
-
-**Symptom:** Eine Funktion läuft nicht, obwohl sie aktiviert sein
-sollte.
-
-**Mögliche Ursachen:** Schreibfehler im Einstellungsnamen, falscher
-Wert, doppelter Eintrag, Leerzeichen oder Sonderzeichen im Wert oder
-Änderung an der falschen Datei.
-
-``` bash
 cat ../music/ripfs.conf
 ```
 
-Die Schreibweise muss exakt stimmen. Doppelte Einträge vermeiden. Bei
-Zahlenwerten auf gültige Werte achten.
+Schlüssel exakt schreiben, doppelte Einträge vermeiden und die richtige Konfigurationsdatei bearbeiten.
 
-### 16.4 Automatik arbeitet nicht
+### 15.3 Import bleibt stehen
 
-**Symptom:** Neue Dateien werden nicht verarbeitet.
-
-**Mögliche Ursachen:** Automatik angehalten, Importfunktion deaktiviert,
-Steuerdatei vorhanden, Speicherplatzgrenze erreicht oder Eingabedateien
-im falschen Verzeichnis.
-
-``` bash
-ls -la ../music/
-```
-
-Die Datei `ipfs-urls.delete-this-file-2-START-AUTOMATION` prüfen. Danach
-`start_rips_at_startup`, `restartEngine` und `maxSpace` kontrollieren.
-Auch die Protokolle der Importfunktion prüfen.
-
-### 16.5 IPFS ist nicht erreichbar
-
-**Symptom:** Dateien können nicht hinzugefügt oder heruntergeladen
-werden; die Website wird nicht veröffentlicht.
-
-**Mögliche Ursachen:** IPFS-Dienst läuft nicht, Netzwerkverbindung
-fehlt, IPFS ist nicht initialisiert, Gateway falsch konfiguriert oder
-ein benötigter Port ist belegt.
-
-``` bash
-ipfs id
-ipfs swarm peers
-ipfs config Addresses.Gateway
-```
-
-Bei fehlenden Peer-Verbindungen Netzwerk und IPFS-Verbindung prüfen. Bei
-Gateway-Problemen `gatewayLAN` kontrollieren.
-
-### 16.6 Website wird nicht angezeigt
-
-**Mögliche Ursachen:** IPFS nicht gestartet, Gateway nicht erreichbar,
-keine gültigen Sammlungen, Website noch nicht veröffentlicht oder
-IPNS-Auflösung schlägt fehl.
-
-``` bash
-ipfs id
-ipfs name resolve <IPNS-Adresse>
-```
-
-Anschließend `ipfs-urls-local.html` und die Protokolle kontrollieren.
-Für den Zugriff aus dem LAN zusätzlich `gatewayLAN:1` und die Firewall
-prüfen.
-
-### 16.7 Import bleibt stehen
-
-**Mögliche Ursachen:** Importliste fehlt oder ist leer, IPFS nicht
-erreichbar, Datei beschädigt, zu wenig Speicherplatz, benötigtes
-Programm fehlt oder Import wurde unterbrochen.
-
-``` bash
+```bash
 ls -lah ../music/.import/
 ls -l ../music/ipfs-urls-import-searchlist.txt
 tail -n 100 ../music/logs/import_run.log
 ```
 
-Fehlgeschlagene Importe befinden sich unter `import-failed/`.
+Zusätzlich `import-failed/`, IPFS-Erreichbarkeit, freien Speicher und benötigte Programme kontrollieren.
 
-### 16.8 YouTube-Download funktioniert nicht
+### 15.4 YouTube-Download funktioniert nicht
 
-**Mögliche Ursachen:** YouTube blockiert die verwendete Client-Kennung,
-yt-dlp fehlt oder ist veraltet, Netzwerkproblem, Suchliste fehlt oder
-Wartezeiten sind ungünstig eingestellt.
-
-``` bash
+```bash
 yt-dlp --version
+ripfsd.sh ytdlp-update
 ```
 
-`ytPlayerClient`, `ytHits`, `ytSleepRequests`, `ytSleepInterval` und
-`ytMaxSleepInterval` kontrollieren. Bei einer Meldung wie „not a bot"
-kann ein anderer Wert für `ytPlayerClient` getestet werden.
+Netzwerkzugriff, yt-dlp-Version, JavaScript-Laufzeit, Suchliste und Wartezeiten prüfen. `ytPlayerClient` testweise leeren oder einen anderen unterstützten Client versuchen.
 
-### 16.9 Musik wird nicht abgespielt
+### 15.5 Musik wird nicht abgespielt
 
-**Mögliche Ursachen:** mpg123 fehlt, keine gültige Playlist, falsches
-oder belegtes Audiogerät, Soundkarte nicht erkannt, fehlende
-Audioberechtigung oder Lautstärke auf null.
-
-``` bash
+```bash
 mpg123 --version
 ripfsd.sh audio-test
 ripfsd.sh audio-autoconf
 ripfsd.sh volume show
 ```
 
-Wenn ein bestimmtes Gerät funktioniert, kann es unter `audioDevice`
-eingetragen werden. Bei deaktiviertem `playerSudo` muss der Benutzer
-gegebenenfalls Mitglied der Gruppe `audio` sein.
+Prüfen, ob eine gültige Playlist existiert, das Audiogerät frei ist und die Benutzerrechte stimmen.
 
-### 16.10 Lautstärke lässt sich nicht ändern
+### 15.6 Videoverarbeitung schlägt fehl
 
-**Mögliche Ursachen:** Falscher Mixer-Regler, `amixer` fehlt, falsche
-Soundkartennummer oder falsche Werte für `mixerVolume` bzw.
-`mixerControl`. Digitale Lautstärke kann erst beim nächsten Titel
-wirken.
-
-``` bash
-ripfsd.sh volume show
-```
-
-Bei ALSA-Mixer-Verwendung `mixerControl` und `mixerVolume` prüfen. Für
-die Mixer-Verwaltung wird `alsa-utils` benötigt.
-
-### 16.11 Videoverarbeitung schlägt fehl
-
-**Mögliche Ursachen:** ffmpeg fehlt, Datei beschädigt, Codec nicht
-unterstützt, Speicherplatz knapp, Pfad falsch oder Eingabedateien haben
-inkompatible Eigenschaften.
-
-``` bash
+```bash
 ffmpeg -version
 ffprobe -version
 ```
 
-Zunächst prüfen, ob die Eingabedateien einzeln abspielbar sind. Beim
-Zusammenfügen kann `--encode` verwendet werden, um eine Neukodierung zu
-erzwingen.
+Eingabedatei einzeln testen, freien Speicher kontrollieren und bei inkompatiblen MP4-Eigenschaften die Neukodierung verwenden.
 
-### 16.12 Zu wenig Speicherplatz
+### 15.7 Speicherplatz knapp
 
-**Mögliche Ursachen:** IPFS-Repository zu groß, zu viele temporäre
-Dateien, Sicherungen belegen Speicher oder Videoverarbeitung benötigt
-zusätzlichen Platz.
-
-``` bash
+```bash
 df -h
 du -sh ../music/
 ```
 
-`maxSpace` kontrollieren. Vor manuellen Löschaktionen wichtige Daten und
-Sicherungen prüfen.
+`maxSpace`, Backups, temporäre Dateien und IPFS-Speicherbelegung kontrollieren. Nicht unüberlegt Dateien oder IPFS-Pins löschen.
 
-### 16.13 Freundesdaten werden nicht synchronisiert
+### 15.8 Freundesdaten werden nicht synchronisiert
 
-**Mögliche Ursachen:** `friends.txt` leer, IPFS-Verbindung gestört,
-`dailySyncFriends` deaktiviert, `handleFriendsData` auf `0` oder
-Größenbegrenzung zu niedrig.
-
-``` bash
+```bash
 cat ../music/friends/friends.txt
 ```
 
-`shareFriends`, `shareData`, `dailySyncFriends`, `handleFriendsData` und
-`maxFriendBytes` kontrollieren.
+`shareFriends`, `shareData`, `dailySyncFriends`, `handleFriendsData` und `maxFriendBytes` kontrollieren.
 
-### 16.14 Webseiten-Spiegelung funktioniert nicht
+### 15.9 Spiegelung funktioniert nicht
 
-**Mögliche Ursachen:** URL falsch, Webseite nicht erreichbar, IPFS nicht
-verfügbar, Downloadgrenze erreicht, Zeitlimit überschritten oder
-IPNS-Auflösung fehlgeschlagen.
-
-``` bash
+```bash
 tail -n 100 ../music/logs/mirror_wget.log
 ```
 
-`mirrorURL`, `mirrorIPNS`, `mirrorLevel`, `mirrorMaxGB` und
-`mirrorMaxHours` prüfen. Nach einem fehlgeschlagenen Versuch wartet das
-Programm zunächst 60 Minuten bis zum nächsten Versuch.
+URL, Netzwerk, IPFS, Spiegelungsgrenzen und Laufzeit prüfen. Der aktuelle Daemon-Quelltext führt `mirrorURL` als Konfigurationsschlüssel auf.
 
-### 16.15 Automatische Aktualisierung funktioniert nicht
+### 15.10 Update funktioniert nicht
 
-**Mögliche Ursachen:** `updateInterval:0`, GitHub nicht erreichbar,
-Repository-Name falsch, Branch oder Dateiname falsch oder fehlende
-Zugriffsrechte.
-
-``` bash
+```bash
 ripfsd.sh version
 ripfsd.sh update
 ```
 
-`updateInterval`, `updateRepo`, `updateBranch` und `updateFile`
-kontrollieren.
+`updateInterval`, `updateRepo`, `updateBranch` und `updateFile` kontrollieren. Außerdem müssen GitHub erreichbar und die Datei abrufbar sein.
 
-### 16.16 Berechtigungsprobleme
+## 16. Sicherheit und bewährte Vorgehensweisen
 
-**Symptom:** Dateien können nicht gelesen, verschoben oder geschrieben
-werden.
-
-**Mögliche Ursachen:** Dateien gehören einem anderen Benutzer,
-Verzeichnisrechte sind zu restriktiv, Dateien wurden mit sudo angelegt
-oder `worldWritable` ist unpassend eingestellt.
-
-``` bash
-ls -la ../music/
-```
-
-`worldWritable` kontrollieren. Nicht pauschal das gesamte System für
-alle Benutzer schreibbar machen.
-
-### 16.17 Allgemeine Vorgehensweise bei Fehlern
-
-1.  Prüfen, ob das Programm läuft.
-2.  Prüfen, ob die betreffende Eingabedatei vorhanden ist.
-3.  Das richtige Arbeitsverzeichnis kontrollieren.
-4.  Die zugehörigen Einstellungen in `ripfs.conf` prüfen.
-5.  Prüfen, ob benötigte Programme installiert sind.
-6.  IPFS-Verbindung und Speicherplatz kontrollieren.
-7.  Das passende Protokoll öffnen.
-8.  Nach der Korrektur den nächsten automatischen Durchlauf abwarten
-    oder den vorgesehenen Einzelbefehl verwenden.
-
-Nützliche Diagnosebefehle:
-
-``` bash
-ripfsd.sh version
-ripfsd.sh audio-test
-ripfsd.sh audio-autoconf
-ripfsd.sh volume show
-ipfs id
-ipfs swarm peers
-df -h
-```
-
-------------------------------------------------------------------------
-
-## Abschließende Hinweise
-
--   Vor Änderungen an der Konfiguration eine Sicherung von `ripfs.conf`
-    anlegen.
--   Vor Wiederherstellungen und größeren Dateioperationen ausreichend
-    Speicherplatz bereitstellen.
--   Importdateien nicht löschen, solange ihre Verarbeitung noch läuft.
--   Bei Problemen zuerst die zugehörigen Protokolle prüfen.
--   Vor Synchronisierungs- und Archivierungsfunktionen Quelle und Ziel
-    sorgfältig kontrollieren.
--   IPFS- und Gateway-Einstellungen bestimmen, ob Inhalte nur lokal oder
-    auch im Netzwerk erreichbar sind.
-
-------------------------------------------------------------------------
-
-*ToolIPFS – Anwenderhandbuch | Hintergrunddienst: `ripfsd.sh` | Version 1.12.12*
-
+1. Vor Updates und Strukturmigrationen eine Sicherung anlegen.
+2. `worldWritable:1` nur verwenden, wenn weitreichende Schreibrechte ausdrücklich benötigt werden.
+3. `gatewayLAN:1` nur in vertrauenswürdigen lokalen Netzen aktivieren.
+4. DuckDNS-Token und GitHub-Zugangsdaten nicht veröffentlichen. Die GitHub-Token-Datei ist laut Quellkommentar unter `../music` unabhängig von der Konfiguration im Benutzer-Konfigurationsbereich mit restriktiven Rechten abzulegen.
+5. Spiegelungsgrenzen nicht ohne Grund auf unbegrenzt setzen.
+6. Vor `move`, `rebuild` oder Symbolizer-Modi mit Dateiänderungen Quelle und Ziel kontrollieren.
+7. Vor Freigaben über Freunde prüfen, welche Inhalte tatsächlich geteilt werden.
+8. Protokolle regelmäßig kontrollieren und bei Fehlern zunächst die betroffene Funktion isoliert untersuchen.
 
 ---
 
-**Versionsstand dieser Ausgabe:** 1.12.28 (GitHub-Hauptzweig `main`, geprüft am 18.12.2026). Grundlage sind der aktuelle Quelltext von `ripfsd.sh` und die darin enthaltenen Standardwerte und Bedienkommandos. Die Pfade in diesem Handbuch bleiben entsprechend der Vorgabe relativ als `../music/` dargestellt.
+## Versions- und Quellenhinweis
+
+Dieses Handbuch wurde anhand des öffentlich erreichbaren Quellstands von `ripfsd.sh` im GitHub-Repository `rennschnecke123/toolipfs` erstellt. Der im Quelltext angegebene Versionswert lautet **1.12.28**.
+
+- Projekt: https://github.com/rennschnecke123/toolipfs
+- Daemon: https://github.com/rennschnecke123/toolipfs/blob/main/ripfsd.sh
+- README: https://github.com/rennschnecke123/toolipfs/blob/main/README.md
+
+Die README-Datei im Repository enthält einzelne Angaben, die nicht mit dem aktuellen Daemon-Kommentarblock übereinstimmen. Insbesondere wird `mirrorIPNS` dort erwähnt, während der aktuelle Daemon-Kommentar `mirrorURL` dokumentiert. Dieses Handbuch folgt in solchen Fällen dem Daemon-Quelltext.
