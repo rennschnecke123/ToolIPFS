@@ -1,14 +1,14 @@
 # ToolIPFS – Anwenderhandbuch
 
-**Version:** 1.12.28  
-**Stand:** 19. Dezember 2026  
+**Version:** 1.12.28
+**Stand:** 21. Dezember 2026
 **Betriebssystem:** Linux  
 **Arbeitsverzeichnis in dieser Dokumentation:** `../music/`  
 **Konfiguration:** `../music/ripfs.conf`
 
 ToolIPFS ist die Gesamtsoftware. `ripfsd.sh` ist der zentrale Hintergrunddienst und zugleich das Bedienprogramm für einzelne Aufgaben. Dieses Handbuch beschreibt die Bedienung anhand des aktuellen Quellstands von `ripfsd.sh` (Version 1.12.28).
 
-> **Wichtiger Hinweis zu Pfaden:** Alle Datenpfade werden in diesem Handbuch relativ zum ToolIPFS-Arbeitsverzeichnis als `../music/...` angegeben. Das ist eine Dokumentations-Schreibweise. Der Daemon verwendet intern den konfigurierten Benutzerpfad unter `.ipfs/music/`. Bei Cron- und Autostart-Aufrufen sollte deshalb nicht mit relativen Shell-Pfaden für Protokolle gearbeitet werden.
+> **Wichtiger Hinweis zu Pfaden:** Daten- und Projektpfade werden in diesem Handbuch relativ als `../music/...` beschrieben, damit die Dokumentation bei einer späteren Verschiebung des Projektordners verständlich bleibt. Das ist eine Dokumentationsschreibweise: Der Daemon verwendet intern `$HOME/.ipfs/music`. Für Cron-Aufrufe müssen deshalb absolute Pfade verwendet werden; Cron garantiert kein bestimmtes Arbeitsverzeichnis.
 
 ## Inhaltsverzeichnis
 
@@ -291,7 +291,6 @@ Leere Werte bei `audioOutput` und `audioDevice` lassen die automatische Gerätea
 | `duckdnsToken` | DuckDNS-Zugriffstoken |
 | `duckdnsDomain` | Domainnamen ohne `.duckdns.org` |
 
-**Wichtig:** Der aktuelle Daemon-Quelltext dokumentiert `mirrorURL` als Konfigurationsschlüssel für die automatische Spiegelung. `mirrorIPNS` wird im bestehenden README erwähnt, ist aber im aktuellen Kommentarblock des Daemons nicht als unterstützter Konfigurationsschlüssel aufgeführt. Verlasse dich deshalb nicht auf `mirrorIPNS`, solange der Quelltext dies nicht ausdrücklich bestätigt.
 
 ## 6. Daemon, Automatik und Zeitsteuerung
 
@@ -493,7 +492,6 @@ Ohne Protokoll versucht das Programm zunächst HTTPS und danach HTTP. `--silent`
 
 Die Grenzen werden über `mirrorLevel`, `mirrorMaxGB` und `mirrorMaxHours` gesteuert. Laut aktuellem Quellkommentar gelten Standardgrenzen, wenn die Werte leer sind; `0` bedeutet unbegrenzt. Unbegrenzte Spiegelungen können sehr viel Speicher und Bandbreite verbrauchen.
 
-Die automatische Spiegelung über `mirrorURL` ist an Betriebsbedingungen geknüpft: Automatik aus und `restartEngine` auf `0` oder leer. Nicht mit einem nicht bestätigten Schlüssel wie `mirrorIPNS` konfigurieren.
 
 ### 12.2 DuckDNS
 
@@ -700,10 +698,22 @@ ripfsd.sh update
 
 ## Versions- und Quellenhinweis
 
-Dieses Handbuch wurde anhand des öffentlich erreichbaren Quellstands von `ripfsd.sh` im GitHub-Repository `rennschnecke123/toolipfs` erstellt. Der im Quelltext angegebene Versionswert lautet **1.12.28**.
+Diese README wurde mit dem aktuellen GitHub-Quelltext auf dem Branch `main` von `ripfsd.sh` abgeglichen. Der im Daemon deklarierte Versionswert lautet **1.12.28**. Der Daemon-Quelltext ist für unterstützte Befehle und Konfigurationsschlüssel maßgeblich.
+
+Aktuell dokumentierte zusätzliche Funktionen und Einstellungen umfassen unter anderem:
+
+- `ripfsd.sh ytdlp-update`: yt-dlp und bei Bedarf Deno von GitHub installieren bzw. aktualisieren.
+- `ripfsd.sh audio-autoconf` und `ripfsd.sh audio-test`: Audioausgabe automatisch konfigurieren und Geräte testen.
+- `ripfsd.sh volume`: Lautstärke anzeigen, setzen oder relativ verändern.
+- `gatewayLAN`, `worldWritable`, `maxFriendBytes`, `mirrorURL`, `mirrorLevel`, `mirrorMaxGB`, `mirrorMaxHours`.
+- `fetchListHiddenDirs`, `importRetries`, `importRetryMinutes`.
+- `updateInterval`, `updateRepo`, `updateBranch`, `updateFile`.
+- `duckdnsToken` und `duckdnsDomain`.
+
+Die automatische Webseiten-Spiegelung wird über `mirrorURL` ausgelöst. Die IPNS-Adresse dieses Knotens wird dabei mit der erzeugten CID aktualisiert; `mirrorURL` wird nach erfolgreicher Spiegelung geleert.
 
 - Projekt: https://github.com/rennschnecke123/toolipfs
-- Daemon: https://github.com/rennschnecke123/toolipfs/blob/main/ripfsd.sh
-- README: https://github.com/rennschnecke123/toolipfs/blob/main/README.md
+- Aktueller Daemon: https://github.com/rennschnecke123/toolipfs/blob/main/ripfsd.sh
+- Repository-README: https://github.com/rennschnecke123/toolipfs/blob/main/README.md
 
-Die README-Datei im Repository enthält einzelne Angaben, die nicht mit dem aktuellen Daemon-Kommentarblock übereinstimmen. Insbesondere wird `mirrorIPNS` dort erwähnt, während der aktuelle Daemon-Kommentar `mirrorURL` dokumentiert. Dieses Handbuch folgt in solchen Fällen dem Daemon-Quelltext.
+**Stand dieser Dokumentation:** 21. Dezember 2026.
