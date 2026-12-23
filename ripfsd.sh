@@ -23,6 +23,8 @@
 #   ripfsd.sh audio-autoconf       funktionierende Audio-Einstellungen suchen und in ripfs.conf eintragen
 #   ripfsd.sh audio-test           Soundkarte/Geräte für mpg123 testen (Diagnose)
 #   ripfsd.sh update               sofort mit GitHub vergleichen (ignoriert updateInterval)
+#   ripfsd.sh setup                Programme (tor, ffmpeg, cdparanoia, handbrake, mpg123, ipfs, samba) installieren,
+#                                  tor/ipfs/samba prüfen, Samba-Freigabe "ToolIPFS" einrichten
 #   ripfsd.sh ytdlp-update         yt-dlp (und ggf. deno) von GitHub installieren bzw. aktualisieren
 #
 # Konfiguration (ripfs.conf, Format "schluessel:wert"), zusätzlich zu den
@@ -46,7 +48,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.28
+RIPFSD_VERSION=1.12.29
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
@@ -202,6 +204,16 @@ maxSpace:95
 
 # let the ipfs gateway listen on the LAN too (0:localhost only, 1:LAN)
 gatewayLAN:1
+
+# at every start: install missing programs (tor, ffmpeg, cdparanoia, handbrake, mpg123, ipfs, samba, ...)
+# and make sure that tor, ipfs and samba are running (needs sudo -n; 0:no, 1:yes)
+ensureSystem:1
+
+# samba share "ToolIPFS": the music folder with anonymous (guest) access (0:no, 1:yes)
+sambaShare:1
+
+# anonymous users may also write into the share (0:read only, 1:read and write)
+sambaGuestWrite:1
 
 # make files world-writable, chmod 777 (0:no: ug+rwX,o+rX; 1:yes)
 worldWritable:1
@@ -2307,6 +2319,143 @@ job_from_yt() (       # jede Minute (mit 30 s Versatz)
 )
 
 #######################################################################
+# System: Programme, Dienste (tor, ipfs, samba) und Samba-Freigabe "ToolIPFS"
+#######################################################################
+SMB_CONF=${RIPFSD_SMB_CONF:-/etc/samba/smb.conf}
+can_sudo() { sudo -n true 2>/dev/null; }
+# eine Warnung höchstens einmal pro Stunde ins Log schreiben ($1 = Schlüssel, $2 = Text)
+warn_once() {
+	local f="$RUN/warn.$1"
+	if [ ! -f "$f" ] || [ -n "$(find "$f" -mmin +60 -print 2>/dev/null)" ]; then log "$2"; mkdir -p "$RUN"; touch "$f"; fi
+}
+
+# alle Programme, die ripfsd.sh benutzt, per apt nachinstallieren (Befehl -> Paket)
+ensure_packages() {
+	local -A PKG=([tor]=tor [ffmpeg]=ffmpeg [ffprobe]=ffmpeg [cdparanoia]=cdparanoia [HandBrakeCLI]=handbrake-cli [mpg123]=mpg123
+		[smbd]=samba [testparm]=samba-common-bin [lame]=lame [eject]=eject [convert]=imagemagick [mogrify]=imagemagick
+		[rsync]=rsync [wget]=wget [curl]=curl [qrencode]=qrencode [amixer]=alsa-utils [unzip]=unzip)
+	local c miss=() pk
+	for c in "${!PKG[@]}"; do command -v "$c" >/dev/null 2>&1 || miss+=("${PKG[$c]}"); done
+	[ "${#miss[@]}" -gt 0 ] || return 0
+	mapfile -t pk < <(printf '%s\n' "${miss[@]}" | sort -u)
+	command -v apt-get >/dev/null 2>&1 || { log "system: apt-get nicht gefunden - bitte von Hand installieren: ${pk[*]}"; return 1; }
+	apt_need "${pk[@]}"
+}
+
+# ipfs (Kubo) von dist.ipfs.tech installieren, wenn es fehlt (nur installieren, nie automatisch aktualisieren)
+install_ipfs() (
+	command -v ipfs >/dev/null 2>&1 && exit 0
+	command -v curl >/dev/null 2>&1 || { log "ipfs: curl fehlt - Installation nicht möglich"; exit 1; }
+	case $(uname -m) in x86_64|amd64) a=linux-amd64 ;; aarch64|arm64) a=linux-arm64 ;; armv7l|armv7) a=linux-arm ;; *) log "ipfs: Architektur $(uname -m) wird nicht unterstützt"; exit 1 ;; esac
+	tag=$(gh_latest_tag ipfs/kubo) || { log "ipfs: neueste Kubo-Version nicht ermittelbar"; exit 1; }
+	[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { log "ipfs: unerwartete Version '$tag'"; exit 1; }
+	tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
+	f="kubo_${tag}_${a}.tar.gz"; u="https://dist.ipfs.tech/kubo/$tag/$f"
+	{ gh_download "$u" "$tmp/$f" && gh_download "$u.sha512" "$tmp/sum"; } || { log "ipfs: Download fehlgeschlagen ($u)"; exit 1; }
+	[ "$(awk '{print $1; exit}' "$tmp/sum")" = "$(sha512sum "$tmp/$f" | cut -d' ' -f1)" ] || { log "ipfs: Prüfsumme stimmt nicht - abgebrochen"; exit 1; }
+	tar -xzf "$tmp/$f" -C "$tmp" kubo/ipfs 2>/dev/null && "$tmp/kubo/ipfs" --version >/dev/null 2>&1 || { log "ipfs: Programm lässt sich nicht starten"; exit 1; }
+	mkdir -p "$HOME/.local/bin" && mv -f "$tmp/kubo/ipfs" "$HOME/.local/bin/ipfs.new" && mv -f "$HOME/.local/bin/ipfs.new" "$HOME/.local/bin/ipfs" \
+		&& log "ipfs $tag installiert: $HOME/.local/bin/ipfs"
+)
+
+# systemd-Dienst sicherstellen: aktiviert (Start beim Booten) und gestartet
+unit_exists() { systemctl list-unit-files "$1.service" 2>/dev/null | grep -q "^$1\.service"; }
+ensure_unit() {
+	unit_exists "$1" || return 2
+	if ! systemctl is-enabled --quiet "$1" 2>/dev/null; then
+		can_sudo && sudo -n systemctl enable "$1" >/dev/null 2>&1 && log "system: $1 für den Start beim Booten aktiviert"
+	fi
+	if ! systemctl is-active --quiet "$1" 2>/dev/null; then
+		can_sudo || { warn_once "unit.$1" "system: $1 läuft nicht und sudo -n fehlt - bitte starten: sudo systemctl enable --now $1"; return 1; }
+		sudo -n systemctl start "$1" >/dev/null 2>&1 && log "system: $1 gestartet" || { warn_once "unit.$1" "system: $1 lässt sich nicht starten (journalctl -u $1)"; return 1; }
+	fi
+	return 0
+}
+# tor, samba und ipfs müssen laufen ($1 = noipfs: ipfs nicht prüfen, z. B. beim Start, bevor der Daemon gestartet wurde)
+ensure_services() {
+	command -v systemctl >/dev/null 2>&1 || { warn_once systemd "system: systemctl fehlt (kein systemd) - tor und samba bitte selbst starten"; return 1; }
+	ensure_unit tor; pgrep -x tor >/dev/null 2>&1 || ensure_unit tor@default
+	pgrep -x tor >/dev/null 2>&1 || warn_once tor "system: tor läuft nicht"
+	ensure_unit smbd; ensure_unit nmbd
+	pgrep -x smbd >/dev/null 2>&1 || warn_once smbd "system: samba (smbd) läuft nicht"
+	if [ "${1:-}" != noipfs ] && ! pgrep -u "$(id -u)" -x ipfs >/dev/null 2>&1; then
+		warn_once ipfs "system: ipfs läuft nicht - loop_ipfs startet den Daemon neu (Log: ipfs-daemon.log)"
+	fi
+	return 0
+}
+
+# Samba-Freigabe "ToolIPFS": der Musikordner, anonymer Zugriff (guest). Die eigenen Blöcke in smb.conf sind markiert.
+setup_samba() {
+	[ "$(cfgv sambaShare)" = 0 ] && return 0
+	command -v smbd >/dev/null 2>&1 || { warn_once smbconf "samba: smbd ist nicht installiert - Freigabe ToolIPFS nicht eingerichtet"; return 1; }
+	[ -f "$SMB_CONF" ] || { warn_once smbconf "samba: $SMB_CONF fehlt"; return 1; }
+	can_sudo || { warn_once smbconf "samba: sudo -n fehlt - Freigabe ToolIPFS nicht eingerichtet"; return 1; }
+	local user grp ro=no stripped new gblock cur
+	user=$(id -un); grp=$(id -gn); [ "$(cfgv sambaGuestWrite)" = 0 ] && ro=yes
+	mkdir -p "$MUSIC"
+	stripped=$(mktemp); new=$(mktemp)
+	# eigene Blöcke entfernen und Leerzeilen am Ende abschneiden (sonst wüchse die Datei bei jedem Lauf um eine Leerzeile)
+	awk '/^# BEGIN ToolIPFS (global|share)/{s=1; next} /^# END ToolIPFS (global|share)/{s=0; next} !s{a[++n]=$0} END{while(n>0 && a[n] ~ /^[[:space:]]*$/) n--; for(i=1;i<=n;i++) print a[i]}' "$SMB_CONF" > "$stripped"
+	if grep -qiE '^\[ToolIPFS\]' "$stripped"; then
+		warn_once smbconf "samba: in $SMB_CONF gibt es schon eine eigene Freigabe [ToolIPFS] - sie bleibt unverändert"
+		rm -f "$stripped" "$new"; return 0
+	fi
+	# Anonymer Zugriff braucht in [global] "map to guest = Bad User"
+	cur=$(testparm -s -v --parameter-name="map to guest" "$stripped" 2>/dev/null | tr -d ' \r\n' | tr 'A-Z' 'a-z')
+	gblock=""; [ "$cur" = baduser ] || gblock=$'# BEGIN ToolIPFS global\n   map to guest = Bad User\n# END ToolIPFS global'
+	GB="$gblock" awk '
+		/^\[global\]/ {g=1; print; next}
+		/^\[/ { if (g && !d && ENVIRON["GB"] != "") {print ENVIRON["GB"]; d=1} g=0 }
+		{print}
+		END { if (g && !d && ENVIRON["GB"] != "") print ENVIRON["GB"] }' "$stripped" > "$new"
+	cat >> "$new" <<EOS
+
+# BEGIN ToolIPFS share
+[ToolIPFS]
+   comment = ToolIPFS
+   path = $MUSIC
+   browseable = yes
+   guest ok = yes
+   guest only = yes
+   read only = $ro
+   force user = $user
+   force group = $grp
+   create mask = 0666
+   directory mask = 0777
+# END ToolIPFS share
+EOS
+	if cmp -s "$new" "$SMB_CONF"; then rm -f "$stripped" "$new"; return 0; fi
+	if command -v testparm >/dev/null 2>&1 && ! testparm -s "$new" >/dev/null 2>&1; then
+		log "samba: die neue Konfiguration ist ungültig - $SMB_CONF bleibt unverändert"; rm -f "$stripped" "$new"; return 1
+	fi
+	[ -e "$SMB_CONF.toolipfs.bak" ] || sudo -n cp -p "$SMB_CONF" "$SMB_CONF.toolipfs.bak"
+	if sudo -n install -m 644 "$new" "$SMB_CONF"; then
+		sudo -n smbcontrol all reload-config >/dev/null 2>&1 || sudo -n systemctl reload-or-restart smbd >/dev/null 2>&1
+		log "samba: Freigabe ToolIPFS ($MUSIC, anonym, $([ "$ro" = no ] && echo lesen+schreiben || echo nur lesen)) eingerichtet; Sicherung: $SMB_CONF.toolipfs.bak"
+		# Firewall (ufw), falls aktiv: Samba zulassen
+		if command -v ufw >/dev/null 2>&1 && sudo -n ufw status 2>/dev/null | grep -qi 'Status: active'; then
+			sudo -n ufw status 2>/dev/null | grep -qi 'Samba' || { sudo -n ufw allow Samba >/dev/null 2>&1 && log "samba: ufw-Regel 'Samba' hinzugefügt"; }
+		fi
+	else
+		log "samba: $SMB_CONF konnte nicht geschrieben werden"; rm -f "$stripped" "$new"; return 1
+	fi
+	rm -f "$stripped" "$new"; return 0
+}
+
+# alles zusammen (beim Start des Daemons und von Hand: ripfsd.sh setup)
+ensure_system() {
+	[ "$(cfgv ensureSystem)" = 0 ] && return 0
+	log "system: Programme und Dienste werden geprüft"
+	ensure_packages
+	install_ipfs; IPFS=$(command -v ipfs || echo "$IPFS")
+	ensure_services noipfs
+	setup_samba
+	return 0
+}
+job_services()    ( [ "$(cfgv ensureSystem)" = 0 ] && exit 0; ensure_services; exit 0 )      # */5
+job_samba_setup() ( [ "$(cfgv ensureSystem)" = 0 ] && exit 0; setup_samba; exit 0 )          # stündlich
+
+#######################################################################
 # yt-dlp von GitHub: installieren, prüfen (SHA-256), aktuell halten; Voraussetzungen sicherstellen
 #######################################################################
 # neuester Release-Tag eines GitHub-Projekts (ohne API-Limit über die Weiterleitung von /releases/latest)
@@ -2322,7 +2471,7 @@ apt_need() {
 	[ "$#" -gt 0 ] || return 0
 	if sudo -n true 2>/dev/null; then
 		log "installiere fehlende Pakete: $*"
-		{ sudo -n apt-get update; sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; } >> "$LOGDIR/ytdlp_apt.log" 2>&1 || { log "apt-get install fehlgeschlagen: $*"; return 1; }
+		{ sudo -n apt-get update; sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"; } >> "$LOGDIR/apt.log" 2>&1 || { log "apt-get install fehlgeschlagen: $*"; return 1; }
 	else
 		log "Voraussetzung fehlt: $* - bitte installieren: sudo apt install $*"; return 1
 	fi
@@ -2934,6 +3083,7 @@ boot_init() {
 	fix_perms "$MUSIC"
 	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
 	archive_key >/dev/null 2>&1                   # group gesetzt -> key sofort in die ripfs.conf eintragen
+	ensure_system                                 # Programme installieren, tor/samba laufen lassen, Freigabe ToolIPFS einrichten
 	fi
 	"$IPFS" init >/dev/null 2>&1
 	if cfg gatewayLAN 1; then "$IPFS" config Addresses.Gateway /ip4/0.0.0.0/tcp/8080 >/dev/null 2>&1
@@ -2972,7 +3122,7 @@ tick() {
 
 	# --- alle 5 Minuten ---
 	if [ $((m % 5)) -eq 0 ]; then
-		run space job_space;       run autofriends job_autofriends; run files2dir job_files2dir
+		run services job_services; run space job_space;       run autofriends job_autofriends; run files2dir job_files2dir
 		run delete_ipfs job_delete_ipfs; run concat_mp4 job_concat_mp4
 		run snapshot_import job_snapshot_import; run export job_export; run mirror job_mirror
 	fi
@@ -2991,7 +3141,7 @@ tick() {
 		run random_friends job_random_friends; run data2web job_data2web
 		run links_archive job_links_archive
 		run trash job_trash;       run logrotate job_logrotate; run unknown_cleanup job_unknown_cleanup
-		run update job_update;     run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon; run ytdlp job_ytdlp
+		run update job_update;     run fetch_notes job_fetch_notes; run fetch_js job_fetch_js; run fetch_icon job_fetch_icon; run ytdlp job_ytdlp; run samba_setup job_samba_setup
 	fi
 	# --- täglich 00:00 ---
 	if [ "$m" -eq 0 ] && [ "$h" -eq 0 ]; then
@@ -3052,6 +3202,7 @@ case "${1:-daemon}" in
 	volume)                             shift; volume_cmd "$@" ;;
 	update)                             job_update 1 ;;
 	ytdlp-update)                       job_ytdlp 1 ;;
+	setup)                              ensure_system ;;
 	job)                                shift; "$@" ;;
 	*) sed -n '2,27p' "$0"; exit 1 ;;
 esac
