@@ -48,7 +48,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.29
+RIPFSD_VERSION=1.12.30
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
@@ -2799,8 +2799,30 @@ import_run() (          # Runner: GO -> kombinieren -> b2i_move
 #######################################################################
 # Dauerläufer (früher @reboot while [ 1 ] ...) - alle mit sleep
 #######################################################################
+# Pfad von ipfs neu bestimmen (das Programm kann nach dem Start installiert worden sein); Rückgabe 0 = ausführbar
+ipfs_resolve() { [ -x "$IPFS" ] || IPFS=$(command -v ipfs || echo "$IPFS"); [ -x "$IPFS" ]; }
+# Repository anlegen und Adresse des Gateways setzen
+ipfs_prepare() {
+	ipfs_resolve || { warn_once ipfsbin "ipfs: Programm nicht gefunden ($IPFS)"; return 1; }
+	"$IPFS" init >/dev/null 2>&1
+	if cfg gatewayLAN 1; then "$IPFS" config Addresses.Gateway /ip4/0.0.0.0/tcp/8080 >/dev/null 2>&1
+	else "$IPFS" config Addresses.Gateway /ip4/127.0.0.1/tcp/8080 >/dev/null 2>&1; fi
+	return 0
+}
+
 loop_ipfs() {
+	local tries=0 w
 	while :; do
+		if ! ipfs_resolve; then
+			# ipfs fehlt: installieren (falls erlaubt) und mit wachsendem Abstand (1 bis 10 Minuten) erneut versuchen
+			[ "$(cfgv ensureSystem)" = 0 ] || install_ipfs
+			if ipfs_resolve; then log "ipfs gefunden/installiert: $IPFS"; ipfs_prepare; tries=0
+			else
+				tries=$((tries + 1)); w=$((tries * 60)); [ "$w" -gt 600 ] && w=600
+				warn_once ipfsbin "ipfs: Programm nicht gefunden ($IPFS) und $([ "$(cfgv ensureSystem)" = 0 ] && echo "ensureSystem:0 - keine Installation" || echo "Installation nicht möglich (Log: ripfsd-boot.log)") - neuer Versuch in $((w / 60)) Min."
+				sleep "$w"; continue
+			fi
+		fi
 		if cfg ipfs_online_at_startup 1; then "$IPFS" daemon; else "$IPFS" daemon --offline; fi >> "$LOGDIR/ipfs-daemon.log" 2>&1
 		sleep 10
 	done
@@ -3083,11 +3105,10 @@ boot_init() {
 	fix_perms "$MUSIC"
 	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
 	archive_key >/dev/null 2>&1                   # group gesetzt -> key sofort in die ripfs.conf eintragen
-	ensure_system                                 # Programme installieren, tor/samba laufen lassen, Freigabe ToolIPFS einrichten
 	fi
-	"$IPFS" init >/dev/null 2>&1
-	if cfg gatewayLAN 1; then "$IPFS" config Addresses.Gateway /ip4/0.0.0.0/tcp/8080 >/dev/null 2>&1
-	else "$IPFS" config Addresses.Gateway /ip4/127.0.0.1/tcp/8080 >/dev/null 2>&1; fi
+	ensure_system                                 # Programme installieren, tor/samba laufen lassen, Freigabe ToolIPFS einrichten
+	                                              # (auch nach einem Update-Neustart: ist nichts zu tun, geht es schnell)
+	ipfs_prepare
 	[ "${RIPFSD_RESTART:-0}" = 1 ] && return 0
 	cfg cam_on_at_startup 1 && sudo -n motion
 	if cfg start_rips_at_startup 1; then rm -f "$F_START"; else rm -f "$F_STOP"; fi
@@ -3102,6 +3123,7 @@ run() {
 tick() {
 	local m h
 	ensure_conf
+	ipfs_resolve                                  # Pfad von ipfs aktuell halten (die Jobs erben ihn)
 	mkdir -p "$LOGDIR"
 	m=$(date +%-M); h=$(date +%-H)
 
