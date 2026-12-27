@@ -48,7 +48,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.30
+RIPFSD_VERSION=1.12.31
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
@@ -2342,20 +2342,90 @@ ensure_packages() {
 	apt_need "${pk[@]}"
 }
 
-# ipfs (Kubo) von dist.ipfs.tech installieren, wenn es fehlt (nur installieren, nie automatisch aktualisieren)
+# ipfs (Kubo) installieren, wenn es fehlt (nur installieren, nie automatisch aktualisieren). Quellen der Reihe nach:
+# 1. GitHub-Release ipfs/kubo (Dateien über die API gesucht), 2. dist.ipfs.tech, 3. apt-Paket "kubo"
 install_ipfs() (
 	command -v ipfs >/dev/null 2>&1 && exit 0
 	command -v curl >/dev/null 2>&1 || { log "ipfs: curl fehlt - Installation nicht möglich"; exit 1; }
-	case $(uname -m) in x86_64|amd64) a=linux-amd64 ;; aarch64|arm64) a=linux-arm64 ;; armv7l|armv7) a=linux-arm ;; *) log "ipfs: Architektur $(uname -m) wird nicht unterstützt"; exit 1 ;; esac
-	tag=$(gh_latest_tag ipfs/kubo) || { log "ipfs: neueste Kubo-Version nicht ermittelbar"; exit 1; }
-	[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { log "ipfs: unerwartete Version '$tag'"; exit 1; }
+	case $(uname -m) in x86_64|amd64) a=linux-amd64 ;; aarch64|arm64) a=linux-arm64 ;; armv7l|armv7) a=linux-arm ;; *) a=""; log "ipfs: für Architektur $(uname -m) gibt es keine fertige Datei - versuche das apt-Paket" ;; esac
 	tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
-	f="kubo_${tag}_${a}.tar.gz"; u="https://dist.ipfs.tech/kubo/$tag/$f"
-	{ gh_download "$u" "$tmp/$f" && gh_download "$u.sha512" "$tmp/sum"; } || { log "ipfs: Download fehlgeschlagen ($u)"; exit 1; }
-	[ "$(awk '{print $1; exit}' "$tmp/sum")" = "$(sha512sum "$tmp/$f" | cut -d' ' -f1)" ] || { log "ipfs: Prüfsumme stimmt nicht - abgebrochen"; exit 1; }
-	tar -xzf "$tmp/$f" -C "$tmp" kubo/ipfs 2>/dev/null && "$tmp/kubo/ipfs" --version >/dev/null 2>&1 || { log "ipfs: Programm lässt sich nicht starten"; exit 1; }
-	mkdir -p "$HOME/.local/bin" && mv -f "$tmp/kubo/ipfs" "$HOME/.local/bin/ipfs.new" && mv -f "$HOME/.local/bin/ipfs.new" "$HOME/.local/bin/ipfs" \
-		&& log "ipfs $tag installiert: $HOME/.local/bin/ipfs"
+	kubo_fetch() {   # $1 = Archiv-Adresse, $2 = Adresse der SHA-512-Datei (darf leer sein); entpackt nach $tmp/kubo
+		rm -rf "$tmp/kubo" "$tmp/k.tgz" "$tmp/k.sum"
+		gh_download "$1" "$tmp/k.tgz" || { log "ipfs: Download fehlgeschlagen: $1 ($(gh_err))"; return 1; }
+		if [ -n "$2" ] && gh_download "$2" "$tmp/k.sum"; then
+			[ "$(awk '{print $1; exit}' "$tmp/k.sum")" = "$(sha512sum "$tmp/k.tgz" | cut -d' ' -f1)" ] || { log "ipfs: Prüfsumme stimmt nicht: $1"; return 1; }
+		else
+			log "ipfs: keine Prüfsumme verfügbar - $1 ist nur per TLS gesichert"
+		fi
+		tar -xzf "$tmp/k.tgz" -C "$tmp" kubo/ipfs 2>/dev/null && "$tmp/kubo/ipfs" --version >/dev/null 2>&1 || { log "ipfs: Archiv unbrauchbar oder Programm startet nicht: $1"; return 1; }
+	}
+	src=""
+	if [ -n "$a" ]; then
+		assets=$(gh_assets ipfs/kubo)
+		url=$(printf '%s\n' "$assets" | grep -E "/kubo_v[0-9.]+_${a}\.tar\.gz$" | head -n1)
+		if [ -n "$url" ]; then
+			sum=$(printf '%s\n' "$assets" | grep -F "${url##*/}.sha512" | head -n1)
+			kubo_fetch "$url" "$sum" && src="GitHub ($url)"
+		else
+			log "ipfs: in der GitHub-Release von ipfs/kubo ist keine Datei für $a aufgeführt ($(gh_err))"
+		fi
+		if [ -z "$src" ]; then
+			tag=$(gh_latest_tag ipfs/kubo) || tag=""
+			if [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+				f="kubo_${tag}_${a}.tar.gz"; u="https://dist.ipfs.tech/kubo/$tag/$f"
+				kubo_fetch "$u" "$u.sha512" && src="dist.ipfs.tech ($u)"
+			else
+				log "ipfs: neueste Kubo-Version nicht ermittelbar ('$tag', $(gh_err))"
+			fi
+		fi
+	fi
+	if [ -n "$src" ]; then
+		mkdir -p "$HOME/.local/bin" && mv -f "$tmp/kubo/ipfs" "$HOME/.local/bin/ipfs.new" && mv -f "$HOME/.local/bin/ipfs.new" "$HOME/.local/bin/ipfs" \
+			&& log "ipfs installiert: $HOME/.local/bin/ipfs - Quelle: $src" && exit 0
+		exit 1
+	fi
+	if command -v apt-get >/dev/null 2>&1 && apt-cache show kubo >/dev/null 2>&1; then
+		apt_need kubo; command -v ipfs >/dev/null 2>&1 && { log "ipfs: aus dem apt-Paket kubo installiert"; exit 0; }
+	fi
+	log "ipfs: keine Quelle erreichbar (GitHub, dist.ipfs.tech, apt) - Netzwerk/Proxy prüfen oder von Hand installieren: https://docs.ipfs.tech/install/command-line/"
+	exit 1
+)
+
+# songrec (Titelerkennung) installieren, wenn es fehlt. Quellen: 1. apt-Paket, 2. GitHub-Release marin-m/SongRec
+# (AppImage oder .deb, über die API gesucht)
+install_songrec() (
+	command -v songrec >/dev/null 2>&1 && exit 0
+	if command -v apt-get >/dev/null 2>&1 && apt-cache show songrec >/dev/null 2>&1; then
+		apt_need songrec; command -v songrec >/dev/null 2>&1 && { log "songrec: aus dem apt-Paket installiert"; exit 0; }
+	fi
+	command -v curl >/dev/null 2>&1 || { log "songrec: curl fehlt - Installation nicht möglich"; exit 1; }
+	case $(uname -m) in x86_64|amd64) pat='(x86_64|amd64)' ;; aarch64|arm64) pat='(aarch64|arm64)' ;; *) pat='' ;; esac
+	assets=$(gh_assets marin-m/SongRec)
+	img=""; deb=""
+	if [ -n "$pat" ]; then
+		img=$(printf '%s\n' "$assets" | grep -iE "$pat.*\.AppImage$|\.AppImage.*$pat" | head -n1)
+		deb=$(printf '%s\n' "$assets" | grep -iE "$pat.*\.deb$" | head -n1)
+	fi
+	tmp=$(mktemp -d) || exit 1; trap 'rm -rf "$tmp"' EXIT
+	if [ -n "$img" ]; then
+		gh_download "$img" "$tmp/songrec.AppImage" || { log "songrec: Download fehlgeschlagen: $img ($(gh_err))"; exit 1; }
+		chmod 755 "$tmp/songrec.AppImage"
+		"$tmp/songrec.AppImage" --appimage-extract-and-run --help >/dev/null 2>&1 || "$tmp/songrec.AppImage" --help >/dev/null 2>&1 \
+			|| { log "songrec: AppImage startet nicht (FUSE/Bibliotheken fehlen?)"; exit 1; }
+		d="$HOME/.local/share/ripfsd"; mkdir -p "$d" "$HOME/.local/bin"
+		mv -f "$tmp/songrec.AppImage" "$d/songrec.AppImage"
+		printf '#!/bin/sh\nimg="%s"\n"$img" --help >/dev/null 2>&1 && exec "$img" "$@"\nexec "$img" --appimage-extract-and-run "$@"\n' "$d/songrec.AppImage" > "$HOME/.local/bin/songrec.new"
+		chmod 755 "$HOME/.local/bin/songrec.new" && mv -f "$HOME/.local/bin/songrec.new" "$HOME/.local/bin/songrec"
+		log "songrec: AppImage von GitHub installiert ($img)"; exit 0
+	elif [ -n "$deb" ]; then
+		gh_download "$deb" "$tmp/songrec.deb" || { log "songrec: Download fehlgeschlagen: $deb ($(gh_err))"; exit 1; }
+		can_sudo || { log "songrec: sudo -n fehlt - bitte von Hand: sudo apt install ./songrec.deb ($deb)"; exit 1; }
+		sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y "$tmp/songrec.deb" >> "$LOGDIR/apt.log" 2>&1 \
+			&& command -v songrec >/dev/null 2>&1 && { log "songrec: .deb von GitHub installiert ($deb)"; exit 0; }
+		log "songrec: Installation des .deb fehlgeschlagen (Log: apt.log)"; exit 1
+	fi
+	log "songrec: weder apt-Paket noch Datei in der GitHub-Release gefunden ($(gh_err)) - bitte von Hand: https://github.com/marin-m/SongRec (z. B. cargo install songrec)"
+	exit 1
 )
 
 # systemd-Dienst sicherstellen: aktiviert (Start beim Booten) und gestartet
@@ -2448,6 +2518,7 @@ ensure_system() {
 	log "system: Programme und Dienste werden geprüft"
 	ensure_packages
 	install_ipfs; IPFS=$(command -v ipfs || echo "$IPFS")
+	install_songrec
 	ensure_services noipfs
 	setup_samba
 	return 0
@@ -2464,7 +2535,14 @@ gh_latest_tag() {
 	[[ $u == */releases/tag/* ]] || return 1
 	printf '%s' "${u##*/}"
 }
-gh_download() { curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --max-time 900 --max-filesize 400000000 -o "$2" "$1"; }
+gh_download() { mkdir -p "$RUN"; curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --max-time 900 --max-filesize 400000000 -o "$2" "$1" 2>"$RUN/gh.err"; }
+gh_err() { head -c 160 "$RUN/gh.err" 2>/dev/null | tr '\n' ' '; }                # letzte curl-Fehlermeldung
+# alle Dateien der neuesten GitHub-Release eines Projekts (Download-Adressen), über die API - Namen werden nicht geraten
+gh_assets() {
+	mkdir -p "$RUN"
+	curl -fsSL --proto =https --proto-redir =https --tlsv1.2 --max-time 60 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$1/releases/latest" 2>"$RUN/gh.err" \
+		| grep -oE '"browser_download_url": *"[^"]+"' | sed -E 's/.*"(https[^"]+)"$/\1/'
+}
 
 # fehlende Pakete per apt nachinstallieren (nur mit sudo -n); sonst klare Meldung
 apt_need() {
