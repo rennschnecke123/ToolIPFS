@@ -48,7 +48,7 @@
 #######################################################################
 
 # WICHTIG: bei jeder Änderung im Repo diese Version erhöhen, sonst wird nicht aktualisiert!
-RIPFSD_VERSION=1.12.31.1
+RIPFSD_VERSION=1.12.32
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
 export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
@@ -2424,7 +2424,26 @@ install_songrec() (
 			&& command -v songrec >/dev/null 2>&1 && { log "songrec: .deb von GitHub installiert ($deb)"; exit 0; }
 		log "songrec: Installation des .deb fehlgeschlagen (Log: apt.log)"; exit 1
 	fi
-	log "songrec: weder apt-Paket noch Datei in der GitHub-Release gefunden ($(gh_err)) - bitte von Hand: https://github.com/marin-m/SongRec (z. B. cargo install songrec)"
+	log "songrec: die GitHub-Release hat keine passende Datei ($(printf '%s\n' "$assets" | grep -c .) Datei(en) aufgeführt) und es gibt kein apt-Paket - versuche Flatpak"
+	# Flatpak (Flathub baut SongRec aus dem GitHub-Quelltext). Groß, weil die Laufzeit mitkommt - dauert einige Minuten.
+	fl="$LOGDIR/songrec_flatpak.log"
+	command -v flatpak >/dev/null 2>&1 || apt_need flatpak >/dev/null 2>&1
+	if command -v flatpak >/dev/null 2>&1; then
+		app=com.github.marinm.songrec
+		{ flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo \
+		  && flatpak install --user -y --noninteractive flathub "$app" \
+		  && flatpak override --user --filesystem=host "$app"; } >> "$fl" 2>&1 \
+		&& {
+			mkdir -p "$HOME/.local/bin"
+			printf '#!/bin/sh\nexec flatpak run --user %s "$@"\n' "$app" > "$HOME/.local/bin/songrec.new"
+			chmod 755 "$HOME/.local/bin/songrec.new" && mv -f "$HOME/.local/bin/songrec.new" "$HOME/.local/bin/songrec"
+			log "songrec: über Flatpak installiert ($app, Aufruf: $HOME/.local/bin/songrec)"; exit 0
+		}
+		log "songrec: Flatpak-Installation fehlgeschlagen (Log: songrec_flatpak.log)"
+	else
+		log "songrec: flatpak lässt sich nicht installieren"
+	fi
+	log "songrec: bitte von Hand installieren: https://github.com/marin-m/SongRec (z. B. cargo install songrec)"
 	exit 1
 )
 
@@ -2513,14 +2532,28 @@ EOS
 }
 
 # alles zusammen (beim Start des Daemons und von Hand: ripfsd.sh setup)
+# Zustand der wichtigsten Programme ins Log: Pfad und Version (ein nicht startendes ipfs/songrec wird als Fehler gemeldet)
+system_report() {
+	local c p v
+	for c in ipfs songrec tor ffmpeg cdparanoia HandBrakeCLI mpg123 smbd yt-dlp; do
+		[ "$c" = yt-dlp ] && p=$YTDLP || p=$(command -v "$c" 2>/dev/null)
+		if [ -z "$p" ] || [ ! -x "$p" ]; then log "system: $c: FEHLT"; continue; fi
+		v=$(timeout 10 "$p" --version 2>&1 | head -n1 | cut -c1-70);
+		if { [ "$c" = ipfs ] || [ "$c" = songrec ]; } && [ -z "$v" ]; then log "system: $c: $p lässt sich NICHT starten"
+		else log "system: $c: $p ${v:+($v)}"; fi
+	done
+}
+
+# $1 = bg: songrec (kann lange dauern) im Hintergrund installieren, Meldungen in logs/songrec_install.log
 ensure_system() {
 	[ "$(cfgv ensureSystem)" = 0 ] && return 0
 	log "system: Programme und Dienste werden geprüft"
 	ensure_packages
 	install_ipfs; IPFS=$(command -v ipfs || echo "$IPFS")
-	install_songrec
+	if [ "${1:-}" = bg ]; then ( install_songrec >> "$LOGDIR/songrec_install.log" 2>&1 ) 200>&- & else install_songrec; fi
 	ensure_services noipfs
 	setup_samba
+	system_report
 	return 0
 }
 job_services()    ( [ "$(cfgv ensureSystem)" = 0 ] && exit 0; ensure_services; exit 0 )      # */5
@@ -3184,7 +3217,7 @@ boot_init() {
 	touch "$LIST"; sort -u "$LIST" > "$RUN/list.tmp" && cat "$RUN/list.tmp" > "$LIST"
 	archive_key >/dev/null 2>&1                   # group gesetzt -> key sofort in die ripfs.conf eintragen
 	fi
-	ensure_system                                 # Programme installieren, tor/samba laufen lassen, Freigabe ToolIPFS einrichten
+	ensure_system bg                              # Programme installieren, tor/samba laufen lassen, Freigabe ToolIPFS einrichten
 	                                              # (auch nach einem Update-Neustart: ist nichts zu tun, geht es schnell)
 	ipfs_prepare
 	[ "${RIPFSD_RESTART:-0}" = 1 ] && return 0
